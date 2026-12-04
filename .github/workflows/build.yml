@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk pcscd libpcsclite-dev libpcsclite1 opensc zip
+          sudo apt-get install -y python3-tk pcscd libpcsclite-dev libpcsclite1 libccid opensc zip python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libgirepository1.0-dev
 
       - name: Install System Dependencies (macOS)
         if: runner.os == 'macOS'
@@ -57,7 +57,7 @@ jobs:
       - name: Build Executable (Windows)
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --onefile --noconsole --icon=app_icon.ico --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --add-data "app_icon.ico;." --add-data "app_icon.png;." --name "Abinfo_Signer_Offline" server2.py
+          pyinstaller --onefile --noconsole --icon=app_icon.ico --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --add-data "app_icon.ico;." --add-data "app_icon.png;." --add-data "icon.ico;." --add-data "version.json;." --name "Abinfo_Signer_Offline" server_windows.py
 
       - name: Decode & Code-Sign Executable (Windows Only)
         if: runner.os == 'Windows' && env.CERT_BASE64 != ''
@@ -122,14 +122,15 @@ jobs:
       - name: Build Standalone Binary (Linux)
         if: runner.os == 'Linux'
         run: |
-          pyinstaller --onefile --noconsole --icon=app_icon.png --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --add-data "app_icon.png:." --name "Abinfo_Signer_Offline" server2.py
+          pyinstaller --onefile --noconsole --icon=app_icon.png --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._appindicator --hidden-import pystray._gtk --hidden-import pystray._xorg --hidden-import PIL._tkinter_finder --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_linux.py
           chmod +x dist/Abinfo_Signer_Offline
-          cp install_linux.sh dist/install.sh && chmod +x dist/install.sh
+          cp install_linux.sh dist/install.sh && sed -i 's/\r$//' dist/install.sh && chmod +x dist/install.sh
           cp ab_infotech_ca_cert.cer dist/
           cp app_icon.png dist/icon.png
+          cp version.json dist/
           mkdir -p dist/drivers/linux
           cp drivers/linux/*.so dist/drivers/linux/ 2>/dev/null || true
-          cd dist && tar -czvf Abinfo_Signer_Linux_x64.tar.gz Abinfo_Signer_Offline install.sh ab_infotech_ca_cert.cer icon.png drivers
+          cd dist && tar -czvf Abinfo_Signer_Linux_x64.tar.gz Abinfo_Signer_Offline install.sh ab_infotech_ca_cert.cer icon.png version.json drivers
 
       - name: Upload Linux Artifact
         if: runner.os == 'Linux'
@@ -145,12 +146,15 @@ jobs:
       - name: Build Application Bundle (macOS)
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --onefile --windowed --icon=app_icon.png --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --add-data "app_icon.png:." --name "Abinfo_Signer_Offline" server2.py
-          cp install_mac.sh dist/install.sh && chmod +x dist/install.sh
+          pyinstaller --onefile --windowed --icon=app_icon.icns --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._darwin --hidden-import PIL._tkinter_finder --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_mac.py
+          cp install_mac.sh dist/install.sh && tr -d '\r' < install_mac.sh > dist/install.sh && chmod +x dist/install.sh
           cp ab_infotech_ca_cert.cer dist/
+          cp app_icon.png dist/icon.png
+          cp version.json dist/
           mkdir -p dist/drivers/macos
           cp drivers/macos/*.dylib dist/drivers/macos/ 2>/dev/null || true
-          cd dist && zip -r Abinfo_Signer_macOS.zip Abinfo_Signer_Offline.app install.sh ab_infotech_ca_cert.cer drivers
+          cp drivers/macos/opensc-pkcs11.so dist/drivers/macos/ 2>/dev/null || true
+          cd dist && zip -r Abinfo_Signer_macOS.zip Abinfo_Signer_Offline.app install.sh ab_infotech_ca_cert.cer icon.png version.json drivers
 
       - name: Upload macOS Artifact
         if: runner.os == 'macOS'
@@ -161,10 +165,11 @@ jobs:
           if-no-files-found: error
 
   # -------------------------------------------------------------
-  # 6. BUILD ANDROID APK
+  # 6. BUILD ANDROID APK (Temporarily disabled as requested)
   # -------------------------------------------------------------
   build-android:
     name: Build Android APK
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Source Code
@@ -197,23 +202,31 @@ jobs:
   # -------------------------------------------------------------
   release:
     name: Publish Public Direct Download Release
-    needs: [build, build-android]
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: artifacts
 
       - name: Organize Release Files
         run: |
           mkdir -p release_assets
-          cp artifacts/Abinfo_Signer_Windows_Setup/Abinfo_Signer_Windows_Setup.exe release_assets/Abinfo_Signer_Windows_Setup.exe || true
-          cp artifacts/Abinfo_Signer_Linux_x64/Abinfo_Signer_Linux_x64.tar.gz release_assets/Abinfo_Signer_Linux.tar.gz || true
-          cp artifacts/Abinfo_Signer_macOS/Abinfo_Signer_macOS.zip release_assets/Abinfo_Signer_macOS.zip || true
-          cp artifacts/Abinfo_Signer_Android/Abinfo_Signer_Android.apk release_assets/Abinfo_Signer_Android.apk || true
+          cp artifacts/Abinfo_Signer_Windows_Setup/Abinfo_Signer_Windows_Setup.exe release_assets/Abinfo_Signer_Windows_Setup.exe 2>/dev/null || true
+          cp artifacts/Abinfo_Signer_Linux_x64/Abinfo_Signer_Linux_x64.tar.gz release_assets/Abinfo_Signer_Linux.tar.gz 2>/dev/null || true
+          cp artifacts/Abinfo_Signer_macOS/Abinfo_Signer_macOS.zip release_assets/Abinfo_Signer_macOS.zip 2>/dev/null || true
+          if [ -f "artifacts/Abinfo_Signer_Android/Abinfo_Signer_Android.apk" ]; then
+            cp artifacts/Abinfo_Signer_Android/Abinfo_Signer_Android.apk release_assets/Abinfo_Signer_Android.apk
+          elif [ -f "Abinfo_Signer_Android.apk" ]; then
+            cp Abinfo_Signer_Android.apk release_assets/Abinfo_Signer_Android.apk
+          fi
           ls -la release_assets
 
       - name: Publish or Update GitHub Release

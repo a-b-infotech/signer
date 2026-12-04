@@ -1,43 +1,107 @@
 #!/bin/bash
 set -e
 
-echo "=== Installing A B INFOTECH SIGNER OFFLINE ==="
+echo "=== Installing A B INFOTECH SIGNER OFFLINE (Linux) ==="
 
 if [ "$EUID" -ne 0 ]; then
   echo "Please run as root or with sudo: sudo ./install.sh"
   exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="/opt/abinfo-signer"
+TARGET_USER="${SUDO_USER:-$USER}"
+TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
+SUDO_USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+if [ -z "$SUDO_USER_HOME" ]; then
+  SUDO_USER_HOME="$(eval echo ~"$TARGET_USER")"
+fi
+
+# 0. Ensure required Smart Card (PC/SC) & tray runtime dependencies are installed & active
+echo "Checking Smart Card (pcscd / libpcsclite) system packages..."
+if command -v apt-get >/dev/null 2>&1; then
+  apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc libnss3-tools openssl libayatana-appindicator3-1 gir1.2-ayatanaappindicator3-0.1 2>/dev/null || \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc openssl 2>/dev/null || true
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q pcsc-lite pcsc-lite-libs pcsc-lite-ccid opensc openssl nss-tools 2>/dev/null || true
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -Sy --noconfirm --needed pcsclite ccid opensc openssl nss 2>/dev/null || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now pcscd.socket 2>/dev/null || true
+  systemctl enable --now pcscd.service 2>/dev/null || systemctl restart pcscd 2>/dev/null || true
+elif command -v service >/dev/null 2>&1; then
+  service pcscd start 2>/dev/null || true
+fi
+
+# 1. Install Application Binary & Assets
 mkdir -p "$APP_DIR"
-cp Abinfo_Signer_Offline "$APP_DIR/" 2>/dev/null || cp ../Abinfo_Signer_Offline "$APP_DIR/" 2>/dev/null || true
-cp ab_infotech_ca_cert.cer "$APP_DIR/" 2>/dev/null || cp ../ab_infotech_ca_cert.cer "$APP_DIR/" 2>/dev/null || true
-cp app_icon.png "$APP_DIR/icon.png" 2>/dev/null || cp icon.png "$APP_DIR/icon.png" 2>/dev/null || true
-chmod +x "$APP_DIR/Abinfo_Signer_Offline"
+if [ -f "$SCRIPT_DIR/Abinfo_Signer_Offline" ]; then
+  cp -f "$SCRIPT_DIR/Abinfo_Signer_Offline" "$APP_DIR/"
+elif [ -f "$SCRIPT_DIR/../Abinfo_Signer_Offline" ]; then
+  cp -f "$SCRIPT_DIR/../Abinfo_Signer_Offline" "$APP_DIR/"
+else
+  echo "Error: Abinfo_Signer_Offline binary not found next to install.sh"
+  exit 1
+fi
+chmod 755 "$APP_DIR/Abinfo_Signer_Offline"
 
-# Install Linux .so token drivers only (no .dll, no .dylib)
-if [ -d "drivers/linux" ]; then
-  mkdir -p "$APP_DIR/drivers/linux"
-  cp -f drivers/linux/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
-elif [ -d "drivers" ]; then
-  mkdir -p "$APP_DIR/drivers/linux"
-  cp -f drivers/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
+for f in ab_infotech_ca_cert.cer version.json; do
+  [ -f "$SCRIPT_DIR/$f" ] && cp -f "$SCRIPT_DIR/$f" "$APP_DIR/" || true
+done
+if [ -f "$SCRIPT_DIR/icon.png" ]; then
+  cp -f "$SCRIPT_DIR/icon.png" "$APP_DIR/icon.png"
+elif [ -f "$SCRIPT_DIR/app_icon.png" ]; then
+  cp -f "$SCRIPT_DIR/app_icon.png" "$APP_DIR/icon.png"
 fi
 
-# 1. Install CA Root Certificate
+# 2. Install Linux .so token drivers only (no .dll, no .dylib)
+rm -rf "$APP_DIR/drivers/windows" "$APP_DIR/drivers/macos" "$APP_DIR/drivers/android"
+mkdir -p "$APP_DIR/drivers/linux"
+if [ -d "$SCRIPT_DIR/drivers/linux" ]; then
+  cp -f "$SCRIPT_DIR"/drivers/linux/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
+elif [ -d "$SCRIPT_DIR/drivers" ]; then
+  cp -f "$SCRIPT_DIR"/drivers/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
+fi
+chmod -R a+rX "$APP_DIR"
+
+# Register bundled .so drivers with dynamic linker
+echo "$APP_DIR/drivers/linux" > /etc/ld.so.conf.d/abinfo-signer.conf
+ldconfig 2>/dev/null || true
+
+# 3. Install CA Root Certificate (convert DER .cer to PEM .crt for Linux trust stores)
 echo "Installing Security Certificate to System Trust Store..."
-if [ -d "/usr/local/share/ca-certificates" ]; then
-  cp "$APP_DIR/ab_infotech_ca_cert.cer" /usr/local/share/ca-certificates/ab_infotech_ca_cert.crt 2>/dev/null || true
-  update-ca-certificates || true
-elif [ -d "/etc/pki/ca-trust/source/anchors" ]; then
-  cp "$APP_DIR/ab_infotech_ca_cert.cer" /etc/pki/ca-trust/source/anchors/ab_infotech_ca_cert.crt 2>/dev/null || true
-  update-ca-trust || true
+if [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
+  PEM_TMP="/tmp/ab_infotech_ca_cert.pem.crt"
+  if grep -q "BEGIN CERTIFICATE" "$APP_DIR/ab_infotech_ca_cert.cer" 2>/dev/null; then
+    cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl x509 -inform DER -in "$APP_DIR/ab_infotech_ca_cert.cer" -out "$PEM_TMP" 2>/dev/null || cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+  else
+    cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+  fi
+
+  if [ -d "/usr/local/share/ca-certificates" ]; then
+    cp -f "$PEM_TMP" /usr/local/share/ca-certificates/ab_infotech_ca_cert.crt 2>/dev/null || true
+    update-ca-certificates || true
+  elif [ -d "/etc/pki/ca-trust/source/anchors" ]; then
+    cp -f "$PEM_TMP" /etc/pki/ca-trust/source/anchors/ab_infotech_ca_cert.crt 2>/dev/null || true
+    update-ca-trust || true
+  fi
+
+  # Also add to user browser NSS DB if certutil is available
+  if command -v certutil >/dev/null 2>&1 && [ -d "$SUDO_USER_HOME/.pki/nssdb" ]; then
+    su - "$TARGET_USER" -c "certutil -d sql:$SUDO_USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA' -i '$PEM_TMP'" 2>/dev/null || true
+  fi
+  rm -f "$PEM_TMP"
 fi
 
-# 2. Create Symlink
+# 4. Create CLI Symlink
 ln -sf "$APP_DIR/Abinfo_Signer_Offline" /usr/local/bin/abinfo-signer
 
-# 3. Create Desktop Launcher
+# 5. Create Desktop Launcher
 cat <<EOF > /usr/share/applications/abinfo-signer.desktop
 [Desktop Entry]
 Name=A B INFOTECH SIGNER OFFLINE
@@ -47,22 +111,35 @@ Icon=/opt/abinfo-signer/icon.png
 Terminal=false
 Type=Application
 Categories=Office;Utility;
+StartupNotify=true
 EOF
-chmod +x /usr/share/applications/abinfo-signer.desktop
+chmod 644 /usr/share/applications/abinfo-signer.desktop
+update-desktop-database /usr/share/applications 2>/dev/null || true
 
-# 4. Copy to user desktop if directory exists
-SUDO_USER_HOME=$(eval echo ~${SUDO_USER:-$USER})
+# 6. Copy to user Desktop if directory exists
 if [ -d "$SUDO_USER_HOME/Desktop" ]; then
-  cp /usr/share/applications/abinfo-signer.desktop "$SUDO_USER_HOME/Desktop/"
-  chown ${SUDO_USER:-$USER} "$SUDO_USER_HOME/Desktop/abinfo-signer.desktop" || true
+  cp -f /usr/share/applications/abinfo-signer.desktop "$SUDO_USER_HOME/Desktop/"
+  chown "${TARGET_USER}:${TARGET_GROUP}" "$SUDO_USER_HOME/Desktop/abinfo-signer.desktop" || true
   chmod +x "$SUDO_USER_HOME/Desktop/abinfo-signer.desktop" || true
+  if command -v gio >/dev/null 2>&1 && [ -n "${SUDO_USER:-}" ]; then
+    su - "$TARGET_USER" -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u $TARGET_USER)/bus gio set '$SUDO_USER_HOME/Desktop/abinfo-signer.desktop' metadata::trusted true" 2>/dev/null || true
+  fi
 fi
 
-# 5. Autostart
+# 7. Autostart in background tray on login
 AUTOSTART_DIR="$SUDO_USER_HOME/.config/autostart"
 mkdir -p "$AUTOSTART_DIR"
-cp /usr/share/applications/abinfo-signer.desktop "$AUTOSTART_DIR/"
-chown ${SUDO_USER:-$USER} "$AUTOSTART_DIR/abinfo-signer.desktop" || true
+cat <<EOF > "$AUTOSTART_DIR/abinfo-signer.desktop"
+[Desktop Entry]
+Name=A B INFOTECH SIGNER OFFLINE
+Comment=Background Local API & Tray Service
+Exec=/opt/abinfo-signer/Abinfo_Signer_Offline --background
+Icon=/opt/abinfo-signer/icon.png
+Terminal=false
+Type=Application
+X-GNOME-Autostart-enabled=true
+EOF
+chown -R "${TARGET_USER}:${TARGET_GROUP}" "$SUDO_USER_HOME/.config/autostart" || true
 
-echo "✓ A B INFOTECH SIGNER OFFLINE installed successfully!"
-echo "Launch from Applications menu or type 'abinfo-signer'."
+echo "✓ A B INFOTECH SIGNER OFFLINE (Linux) installed successfully!"
+echo "Launch from Applications menu or run 'abinfo-signer' in terminal."

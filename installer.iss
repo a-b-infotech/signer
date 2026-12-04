@@ -43,6 +43,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "dist\Abinfo_Signer_Offline.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "app_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "app_icon.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "version.json"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Certificate to be installed (put in {tmp} so it deletes itself automatically after installation)
@@ -64,12 +65,15 @@ Type: files; Name: "{app}\drivers\*.dylib"
 Type: files; Name: "{app}\drivers\*.so"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppIconName}"
-Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; IconFilename: "{app}\{#MyAppIconName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppIconName}"
+Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\{#MyAppIconName}"
 
 [Registry]
-; This makes your app start automatically in the background when Windows boots
+; Remove any duplicate/stale HKCU Run key from older installs
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+    ValueName: "Abinfo_Signer_Offline"; Flags: deletevalue
+; Start automatically in hidden system tray when Windows boots (for all users)
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
     ValueType: string; ValueName: "Abinfo_Signer_Offline"; \
     ValueData: """{app}\{#MyAppExeName}"" --background"; Flags: uninsdeletevalue
 
@@ -78,7 +82,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
 Filename: "certutil.exe"; Parameters: "-addstore Root ""{tmp}\ab_infotech_ca_cert.cer"""; Flags: runhidden; StatusMsg: "Verifying A B INFOTECH Security Certificate..."
 
 ; Launch the app automatically after installation
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; Forcefully kill the application and its background server tree (/T) silently (/runhidden) before uninstalling
