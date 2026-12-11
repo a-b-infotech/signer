@@ -18,7 +18,7 @@ if [ -z "$SUDO_USER_HOME" ]; then
 fi
 
 # 0. Ensure required Smart Card (PC/SC) & tray runtime dependencies are installed & active
-echo "Checking Smart Card (pcscd / libpcsclite) system packages..."
+echo "Checking Smart Card (pcscd / libpcsclite / OpenSC) system packages..."
 if command -v apt-get >/dev/null 2>&1; then
   apt-get update -qq || true
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc libnss3-tools openssl libayatana-appindicator3-1 gir1.2-ayatanaappindicator3-0.1 2>/dev/null || \
@@ -57,19 +57,31 @@ elif [ -f "$SCRIPT_DIR/app_icon.png" ]; then
   cp -f "$SCRIPT_DIR/app_icon.png" "$APP_DIR/icon.png"
 fi
 
-# 2. Install Linux .so token drivers only (no .dll, no .dylib)
+# 2. Clean any legacy linker override and install valid Linux .so drivers only
 rm -rf "$APP_DIR/drivers/windows" "$APP_DIR/drivers/macos" "$APP_DIR/drivers/android"
+if [ -f /etc/ld.so.conf.d/abinfo-signer.conf ]; then
+  rm -f /etc/ld.so.conf.d/abinfo-signer.conf
+  ldconfig 2>/dev/null || true
+fi
+
 mkdir -p "$APP_DIR/drivers/linux"
+copy_real_so() {
+  local src_dir="$1"
+  for so_file in "$src_dir"/*.so; do
+    [ -f "$so_file" ] || continue
+    local sz
+    sz=$(wc -c < "$so_file" 2>/dev/null || echo 0)
+    if [ "$sz" -ge 8192 ]; then
+      cp -f "$so_file" "$APP_DIR/drivers/linux/" 2>/dev/null || true
+    fi
+  done
+}
 if [ -d "$SCRIPT_DIR/drivers/linux" ]; then
-  cp -f "$SCRIPT_DIR"/drivers/linux/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
+  copy_real_so "$SCRIPT_DIR/drivers/linux"
 elif [ -d "$SCRIPT_DIR/drivers" ]; then
-  cp -f "$SCRIPT_DIR"/drivers/*.so "$APP_DIR/drivers/linux/" 2>/dev/null || true
+  copy_real_so "$SCRIPT_DIR/drivers"
 fi
 chmod -R a+rX "$APP_DIR"
-
-# Register bundled .so drivers with dynamic linker
-echo "$APP_DIR/drivers/linux" > /etc/ld.so.conf.d/abinfo-signer.conf
-ldconfig 2>/dev/null || true
 
 # 3. Install CA Root Certificate (convert DER .cer to PEM .crt for Linux trust stores)
 echo "Installing Security Certificate to System Trust Store..."
@@ -91,7 +103,6 @@ if [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
     update-ca-trust || true
   fi
 
-  # Also add to user browser NSS DB if certutil is available
   if command -v certutil >/dev/null 2>&1 && [ -d "$SUDO_USER_HOME/.pki/nssdb" ]; then
     su - "$TARGET_USER" -c "certutil -d sql:$SUDO_USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA' -i '$PEM_TMP'" 2>/dev/null || true
   fi
@@ -140,6 +151,11 @@ Type=Application
 X-GNOME-Autostart-enabled=true
 EOF
 chown -R "${TARGET_USER}:${TARGET_GROUP}" "$SUDO_USER_HOME/.config/autostart" || true
+
+# 8. Verify installation smoke test
+if "$APP_DIR/Abinfo_Signer_Offline" --smoke-test 2>/dev/null; then
+  echo "✓ Self-test passed (Binary & Local API Server OK)"
+fi
 
 echo "✓ A B INFOTECH SIGNER OFFLINE (Linux) installed successfully!"
 echo "Launch from Applications menu or run 'abinfo-signer' in terminal."

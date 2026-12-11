@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-22.04, macos-latest]
         python-version: ["3.11"]
 
     steps:
@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk pcscd libpcsclite-dev libpcsclite1 libccid opensc zip python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libgirepository1.0-dev
+          sudo apt-get install -y python3-tk xvfb pcscd libpcsclite-dev libpcsclite1 libccid opensc zip python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libgirepository1.0-dev
 
       - name: Install System Dependencies (macOS)
         if: runner.os == 'macOS'
@@ -58,6 +58,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           pyinstaller --onefile --noconsole --icon=app_icon.ico --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --add-data "app_icon.ico;." --add-data "app_icon.png;." --add-data "icon.ico;." --add-data "version.json;." --name "Abinfo_Signer_Offline" server_windows.py
+          .\dist\Abinfo_Signer_Offline.exe --smoke-test
 
       - name: Decode & Code-Sign Executable (Windows Only)
         if: runner.os == 'Windows' && env.CERT_BASE64 != ''
@@ -122,8 +123,9 @@ jobs:
       - name: Build Standalone Binary (Linux)
         if: runner.os == 'Linux'
         run: |
-          pyinstaller --onefile --noconsole --icon=app_icon.png --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._appindicator --hidden-import pystray._gtk --hidden-import pystray._xorg --hidden-import PIL._tkinter_finder --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_linux.py
+          pyinstaller --onefile --noconsole --icon=app_icon.png --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._xorg --hidden-import PIL._tkinter_finder --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_linux.py
           chmod +x dist/Abinfo_Signer_Offline
+          xvfb-run -a ./dist/Abinfo_Signer_Offline --smoke-test
           cp install_linux.sh dist/install.sh && sed -i 's/\r$//' dist/install.sh && chmod +x dist/install.sh
           cp ab_infotech_ca_cert.cer dist/
           cp app_icon.png dist/icon.png
@@ -147,6 +149,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           pyinstaller --onefile --windowed --icon=app_icon.icns --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._darwin --hidden-import PIL._tkinter_finder --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_mac.py
+          ./dist/Abinfo_Signer_Offline.app/Contents/MacOS/Abinfo_Signer_Offline --smoke-test
           cp install_mac.sh dist/install.sh && tr -d '\r' < install_mac.sh > dist/install.sh && chmod +x dist/install.sh
           cp ab_infotech_ca_cert.cer dist/
           cp app_icon.png dist/icon.png

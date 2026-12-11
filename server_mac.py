@@ -69,16 +69,12 @@ import subprocess
 
 
 # OS Detection
-
-CURRENT_OS = platform.system()  # 'Windows', 'Darwin' (macOS), or 'Linux'
-
-
+CURRENT_OS = "Darwin"
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
-
 
 
 # GUI & Visual Components
@@ -818,6 +814,16 @@ try:
 
         return None, None, None, None
 
+    def _safe_pkcs11_lib(driver_path):
+        if not driver_path or not os.path.isfile(driver_path):
+            raise FileNotFoundError(f"PKCS#11 driver library not found: {driver_path}")
+        if os.path.getsize(driver_path) < 40000:
+            raise ValueError(
+                f"Driver '{os.path.basename(driver_path)}' is a placeholder stub. "
+                "Please install the official macOS .dylib driver for your USB token (or install OpenSC / select a real .dylib file in Settings -> Token Drivers)."
+            )
+        return pkcs11.lib(driver_path)
+
     def _open_token_session_for_cert(driver_path, pin, cert_alias=None):
         """
         Searches across ALL slots where a token is present, opens with PIN,
@@ -825,7 +831,7 @@ try:
         If the token is split across virtual/reader slots (as on mToken / CryptoID),
         it tests all slots until the certificate and session are established.
         """
-        lib = pkcs11.lib(driver_path)
+        lib = _safe_pkcs11_lib(driver_path)
         slots = []
         try:
             slots = list(lib.get_slots(token_present=True))
@@ -893,11 +899,11 @@ try:
     INSTALL_DIR = os.path.dirname(os.path.realpath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
 except Exception:
     INSTALL_DIR = os.path.dirname(os.path.abspath(__file__))
-SYSTEM_APP_DIRS = ["/Applications/Abinfo_Signer_Offline.app/Contents/MacOS", os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(sys.executable)) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)), "..", "Resources"))]
+EXTRA_RESOURCE_DIRS = ["/Applications/Abinfo_Signer_Offline.app/Contents/MacOS", "/Applications/Abinfo_Signer_Offline.app/Contents/Resources"]
 
 def _get_resource_dirs():
     dirs = []
-    for d in [BUNDLE_DIR, INSTALL_DIR, os.path.dirname(os.path.abspath(__file__))] + SYSTEM_APP_DIRS + [APP_DIR, os.getcwd()]:
+    for d in [BUNDLE_DIR, INSTALL_DIR, os.path.dirname(os.path.abspath(__file__))] + EXTRA_RESOURCE_DIRS + [APP_DIR, os.getcwd()]:
         if d and d not in dirs and os.path.isdir(d):
             dirs.append(d)
     return dirs
@@ -918,20 +924,7 @@ TRAY_ACTIVE = False
 
 
 if not os.path.exists(APP_DIR):
-
     os.makedirs(APP_DIR, exist_ok=True)
-
-    try:
-
-        if CURRENT_OS == 'Windows':
-
-            ctypes.windll.kernel32.SetFileAttributesW(APP_DIR, 0x02)
-
-    except Exception:
-
-        pass
-
-
 
 LOG_FILE = os.path.join(APP_DIR, 'signer_app.log')
 
@@ -1149,8 +1142,7 @@ def load_signature_settings(app):
 
 
 
-# Cross-platform typography helper
-
+# macOS typography helper
 def get_sys_font(size=9, weight="normal"):
     return ("Helvetica Neue", size, weight)
 
@@ -1289,7 +1281,7 @@ class LicenseManager:
 
         icon_binary = b""
 
-        target_icon = _find_resource_file("app_icon.png", "icon.png", "app_icon.ico", "icon.ico") or ""
+        target_icon = _find_resource_file("app_icon.png", "icon.png") or ""
 
         if os.path.exists(target_icon):
 
@@ -1309,15 +1301,7 @@ class LicenseManager:
 
 
 
-        if os.path.exists(LicenseManager.LICENSE_FILE) and CURRENT_OS == 'Windows':
-
-            try:
-
-                ctypes.windll.kernel32.SetFileAttributesW(LicenseManager.LICENSE_FILE, 0x80)
-
-            except Exception:
-
-                pass
+        
 
 
 
@@ -1335,15 +1319,7 @@ class LicenseManager:
 
 
 
-        if CURRENT_OS == 'Windows':
-
-            try:
-
-                ctypes.windll.kernel32.SetFileAttributesW(LicenseManager.LICENSE_FILE, 0x02)
-
-            except Exception:
-
-                pass
+        
 
 
 
@@ -1605,7 +1581,7 @@ class LicenseManager:
 
             try:
 
-                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) A B INFOTECH Suite'})
+                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A B INFOTECH Suite'})
 
                 with urllib.request.urlopen(req, timeout=3.0) as resp:
 
@@ -1711,47 +1687,30 @@ class LicenseManager:
 
 # ==========================================
 
+def _is_real_mac_lib(path):
+    try:
+        return bool(path) and os.path.isfile(path) and path.lower().endswith(('.dylib', '.so')) and os.path.getsize(path) >= 40000
+    except Exception:
+        return False
+
+
 def _pick_best_pkcs11_dll(candidates):
     """
-    Selects the best matching PKCS#11 driver from candidate list.
-    First checks if the driver exists and loads cleanly via pkcs11, then falls back to first existing.
+    Safely selects the best existing macOS PKCS#11 .dylib/.so driver WITHOUT calling
+    C_Initialize in-process at startup. Real vendor/OpenSC libraries (>= 40 KB) are preferred.
     """
-    valid_exts = ('.dll', '.so', '.dylib')
     for p in candidates:
-        if not p: continue
-        target = p
-        if target.lower().endswith('.sig'):
-            target = target[:-4] + '.dll'
-        if os.path.exists(target) and target.lower().endswith(valid_exts):
-            try:
-                pkcs11.lib(target)
-                return target
-            except Exception:
-                pass
+        if _is_real_mac_lib(p):
+            return p
     for p in candidates:
-        if not p: continue
-        target = p
-        if target.lower().endswith('.sig'):
-            target = target[:-4] + '.dll'
-        if os.path.exists(target) and target.lower().endswith(valid_exts):
-            return target
-    for p in candidates:
-        if p and os.path.exists(p):
+        if p and os.path.isfile(p) and p.lower().endswith(('.dylib', '.so')):
             return p
     return candidates[0] if candidates else ""
-
 
 
 def _mac_driver_candidates(*filenames):
     cands = []
     search_dirs = [
-        os.path.join(INSTALL_DIR, "drivers", "macos"),
-        os.path.join(INSTALL_DIR, "drivers"),
-        "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos",
-        os.path.join(BUNDLE_DIR, "drivers", "macos"),
-        os.path.join(APP_DIR, "drivers", "macos"),
-        "/usr/local/lib",
-        "/opt/homebrew/lib",
         "/Library/EnterSafe",
         "/Library/HyperPKI",
         "/Library/HyperPKI/HYP2003",
@@ -1759,6 +1718,12 @@ def _mac_driver_candidates(*filenames):
         "/Library/ProxKey",
         "/Library/InnaIT",
         "/Library/Frameworks/ePass2003.framework/Libraries",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+        os.path.join(INSTALL_DIR, "drivers", "macos"),
+        "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos",
+        os.path.join(BUNDLE_DIR, "drivers", "macos"),
+        os.path.join(APP_DIR, "drivers", "macos"),
     ]
     for d in search_dirs:
         if not d:
@@ -1812,10 +1777,10 @@ def save_custom_driver(name, path):
 
 def get_platform_drivers():
     drivers = {}
-    epass = find_epass_driver_path() or "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos/libhyp2003.dylib"
-    proxkey = find_proxkey_driver_path() or "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos/libWD_PKCS11.dylib"
-    mtoken = find_mtoken_driver_path() or "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos/libcryptoid_pkcs11.dylib"
-    innait = find_innait_driver_path() or "/Applications/Abinfo_Signer_Offline.app/Contents/MacOS/drivers/macos/libinnait_pkcs11.dylib"
+    epass = find_epass_driver_path() or "/Library/EnterSafe/libcastle.dylib"
+    proxkey = find_proxkey_driver_path() or "/Library/ProxKey/libWD_PKCS11.dylib"
+    mtoken = find_mtoken_driver_path() or "/Library/mToken/libcryptoid_pkcs11.dylib"
+    innait = find_innait_driver_path() or "/usr/local/lib/libinnait_pkcs11.dylib"
     opensc = _pick_best_pkcs11_dll(_mac_driver_candidates("opensc-pkcs11.so", "opensc-pkcs11.dylib")) or "/opt/homebrew/lib/opensc-pkcs11.so"
 
     drivers["ePass2003 / HyperPKI (HYP2003) Token"] = epass
@@ -1857,7 +1822,7 @@ def resolve_driver_path(driver_name=""):
     if any(k in dl for k in ['inna', 'precision']):
         return find_innait_driver_path() or d_map.get("InnaIT / Precision Biometric Token", "")
     if 'opensc' in dl:
-        return d_map.get("Generic OpenSC", "") or d_map.get("OpenSC (Linux)", "") or d_map.get("OpenSC (macOS)", "")
+        return d_map.get("Generic OpenSC", "") or d_map.get("OpenSC (macOS)", "")
 
     if os.path.exists(driver_name):
         return driver_name
@@ -2914,172 +2879,55 @@ def get_bbox_bg_color(page_or_pix, bbox, page_rect=None):
 
 
 def safe_insert_pdf_text(page, point_or_rect, text, font_family="Helvetica", fontsize=10.0, color=(0.0, 0.0, 0.0), bold=False, italic=False, underline=False, bg_color=None, align=0, is_box=False, render_mode=0, opacity=1.0):
-
-    """
-
-    Safely inserts text into a PyMuPDF page with 100% guarantee against 'need font file or buffer' errors.
-
-    Automatically handles Base-14 fonts, Windows system fonts, alignment, underline, background fill,
-
-    and Unicode fallback with overflow deficit handling.
-
-    """
-
+    """Safely inserts text into a PyMuPDF page on macOS using macOS fonts and Base-14 PDF fonts."""
     fam = str(font_family).lower()
-
     if any(k in fam for k in ("times", "serif", "roman")):
-
         fn = "tibi" if (bold and italic) else ("tibo" if bold else ("tiit" if italic else "tiro"))
-
-        win_ttf = "timesbi.ttf" if (bold and italic) else ("timesbd.ttf" if bold else ("timesi.ttf" if italic else "times.ttf"))
-
-    elif any(k in fam for k in ("courier", "mono", "typewriter", "consolas")):
-
+        mac_ttfs = ["/System/Library/Fonts/Supplemental/Times New Roman.ttf"]
+    elif any(k in fam for k in ("georgia",)):
+        fn = "tibi" if (bold and italic) else ("tibo" if bold else ("tiit" if italic else "tiro"))
+        mac_ttfs = ["/System/Library/Fonts/Supplemental/Georgia.ttf"]
+    elif any(k in fam for k in ("courier", "mono", "typewriter")):
         fn = "cobi" if (bold and italic) else ("cobo" if bold else ("coit" if italic else "cour"))
-
-        win_ttf = "courbi.ttf" if (bold and italic) else ("courbd.ttf" if bold else ("couri.ttf" if italic else "cour.ttf"))
-
-    elif "calibri" in fam:
-
+        mac_ttfs = ["/System/Library/Fonts/Supplemental/Courier New.ttf"]
+    else:
         fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "calibriz.ttf" if (bold and italic) else ("calibrib.ttf" if bold else ("calibrii.ttf" if italic else "calibri.ttf"))
-
-    elif "segoe" in fam:
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "segoeuiz.ttf" if (bold and italic) else ("segoeuib.ttf" if bold else ("segoeuii.ttf" if italic else "segoeui.ttf"))
-
-    elif "georgia" in fam:
-
-        fn = "tibi" if (bold and italic) else ("tibo" if bold else ("tiit" if italic else "tiro"))
-
-        win_ttf = "georgiaz.ttf" if (bold and italic) else ("georgiab.ttf" if bold else ("georgiai.ttf" if italic else "georgia.ttf"))
-
-    elif "verdana" in fam:
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "verdanaz.ttf" if (bold and italic) else ("verdanab.ttf" if bold else ("verdanai.ttf" if italic else "verdana.ttf"))
-
-    else:  # Helvetica / Arial / Default Sans
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "arialbi.ttf" if (bold and italic) else ("arialbd.ttf" if bold else ("ariali.ttf" if italic else "arial.ttf"))
-
-
-
-    win_fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-
-    specific_win_font = os.path.join(win_fonts_dir, win_ttf)
-
-    fallback_arial = os.path.join(win_fonts_dir, "arial.ttf")
-
-
-
-    # If background color requested, draw filled background box
+        mac_ttfs = [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf" if bold else "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
 
     if bg_color and is_box and isinstance(point_or_rect, fitz.Rect):
-
         try:
-
             page.draw_rect(point_or_rect, color=bg_color, fill=bg_color, fill_opacity=opacity)
-
         except Exception:
-
             pass
-
-
 
     success = False
-
-
-
-    # 1. Try Windows TrueType font matching requested style (best fidelity & Unicode coverage)
-
-    if os.path.exists(specific_win_font):
-
+    chosen_ttf = next((p for p in mac_ttfs if os.path.exists(p)), None)
+    if chosen_ttf:
         try:
-
             if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontfile=specific_win_font, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
+                if page.insert_textbox(point_or_rect, text, fontfile=chosen_ttf, fontsize=fontsize, color=color, align=align, render_mode=render_mode) >= 0:
                     success = True
-
             else:
-
                 pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
-                page.insert_text(pt, text, fontfile=specific_win_font, fontsize=fontsize, color=color, render_mode=render_mode)
-
+                page.insert_text(pt, text, fontfile=chosen_ttf, fontsize=fontsize, color=color, render_mode=render_mode)
                 success = True
-
         except Exception:
-
             pass
-
-
-
-    # 2. Try standard Base-14 font code (guaranteed built into all PDF engines, zero fontfile needed)
 
     if not success:
-
         try:
-
             if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontname=fn, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
+                if page.insert_textbox(point_or_rect, text, fontname=fn, fontsize=fontsize, color=color, align=align, render_mode=render_mode) >= 0:
                     success = True
-
             else:
-
                 pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
                 page.insert_text(pt, text, fontname=fn, fontsize=fontsize, color=color, render_mode=render_mode)
-
                 success = True
-
         except Exception:
-
             pass
-
-
-
-    # 3. Try Windows Arial (universal Unicode support for special symbols / non-latin)
-
-    if not success and os.path.exists(fallback_arial):
-
-        try:
-
-            if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontfile=fallback_arial, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
-                    success = True
-
-            else:
-
-                pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
-                page.insert_text(pt, text, fontfile=fallback_arial, fontsize=fontsize, color=color, render_mode=render_mode)
-
-                success = True
-
-        except Exception:
-
-            pass
-
-
 
     # 4. Universal line-by-line fallback with standard Base-14 Helvetica
 
@@ -4730,9 +4578,7 @@ class LocalApiServerManager:
 
 
 class SoftwareUpdateManager:
-    """
-    Automated version checker & macOS update portal integration.
-    """
+    """Automated version checker & macOS update portal integration."""
     _is_downloading = False
 
     @staticmethod
@@ -5178,7 +5024,7 @@ def api_certs():
 
         try:
 
-            lib = pkcs11.lib(server_config['driver_path'])
+            lib = _safe_pkcs11_lib(server_config['driver_path'])
 
             for slot in lib.get_slots(token_present=True):
 
@@ -6079,7 +5925,7 @@ class AddTextDialog:
 
         tk.Label(fmt_frame, text="Font:", font=get_sys_font(8, "bold"), bg="#F8FAFC").pack(side=tk.LEFT, padx=(0, 2))
 
-        ttk.Combobox(fmt_frame, textvariable=self.font_var, values=["Helvetica", "Arial", "Times-Roman", "Courier", "Calibri", "Segoe UI"], width=11, state="readonly", font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Combobox(fmt_frame, textvariable=self.font_var, values=["Helvetica", "Arial", "Times-Roman", "Courier", "Helvetica Neue"], width=11, state="readonly", font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 6))
 
 
 
@@ -6625,7 +6471,7 @@ class PdfVirtualEditor(tk.Frame):
 
             tk.Label(self.submenu_frame, text="Font:", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT)
 
-            fonts = ["Helvetica", "Arial", "Times-Roman", "Courier", "Calibri", "Segoe UI", "Georgia", "Verdana", "Impact", "Comic Sans MS"]
+            fonts = ["Helvetica", "Arial", "Times-Roman", "Courier", "Georgia", "Verdana", "Impact", "Comic Sans MS"]
 
             self.combo_font = ttk.Combobox(self.submenu_frame, textvariable=self.font_family_var, values=fonts, width=12, state="readonly", font=get_sys_font(8))
 
@@ -10734,7 +10580,7 @@ class BatchFolderDialog:
 
 class SettingsDialog:
 
-    """Unified Settings Dialog for License & Token Drivers with Windows Hardware Diagnostics."""
+    """Unified Settings Dialog for License & Token Drivers with macOS Hardware Diagnostics."""
 
     def __init__(self, parent, main_app, initial_tab=None):
 
@@ -10985,7 +10831,7 @@ class SettingsDialog:
 
         tk.Label(ver_box, text=f"Installed Version: v{APP_VERSION} PRO SUITE", font=get_sys_font(10, "bold"), fg="#047857", bg="#F0FDF4").pack(anchor=tk.W)
 
-        tk.Label(ver_box, text=f"Build Channel: Official macOS Stable Release  |  OS: {CURRENT_OS}", font=get_sys_font(8), fg="#065F46", bg="#F0FDF4").pack(anchor=tk.W, pady=(2, 0))
+        tk.Label(ver_box, text=f"Build Channel: Official macOS Stable Release  |  OS: macOS", font=get_sys_font(8), fg="#065F46", bg="#F0FDF4").pack(anchor=tk.W, pady=(2, 0))
 
 
 
@@ -11270,8 +11116,8 @@ class SettingsDialog:
         c1_grid.pack(fill=tk.X)
         ttk.Button(c1_grid, text="🔍 Check USB Tokens & Smart Cards", style="Tool3D.TButton", command=self._check_mac_readers).grid(row=0, column=0, sticky="ew", padx=3, pady=3)
         ttk.Button(c1_grid, text="🔐 Open Keychain Access", style="Tool3D.TButton", command=lambda: subprocess.Popen(["open", "-a", "Keychain Access"])).grid(row=0, column=1, sticky="ew", padx=3, pady=3)
-        ttk.Button(c1_grid, text="📁 Open Bundled .dylib Drivers", style="Tool3D.TButton", command=self._open_drivers_folder).grid(row=1, column=0, sticky="ew", padx=3, pady=3)
-        ttk.Button(c1_grid, text="🧪 Test Driver Library Loading", style="Primary3D.TButton", command=self._test_driver_libs).grid(row=1, column=1, sticky="ew", padx=3, pady=3)
+        ttk.Button(c1_grid, text="📁 Open Bundled Drivers Folder", style="Tool3D.TButton", command=self._open_drivers_folder).grid(row=1, column=0, sticky="ew", padx=3, pady=3)
+        ttk.Button(c1_grid, text="🧪 Inspect Configured .dylib Drivers", style="Primary3D.TButton", command=self._test_driver_libs).grid(row=1, column=1, sticky="ew", padx=3, pady=3)
         c1_grid.columnconfigure(0, weight=1)
         c1_grid.columnconfigure(1, weight=1)
 
@@ -11318,16 +11164,13 @@ class SettingsDialog:
         for k, p in dmap.items():
             if not p or p == "__CUSTOM__":
                 continue
-            exists = os.path.exists(p)
-            status = "Found" if exists else "Missing"
-            if exists:
-                try:
-                    pkcs11.lib(p)
-                    status = "Loaded OK"
-                except Exception as ex:
-                    status = f"Load error: {ex}"
+            if os.path.isfile(p):
+                sz = os.path.getsize(p)
+                status = f"Ready ({sz // 1024} KB)" if sz >= 40000 else "Placeholder/Install vendor .dylib"
+            else:
+                status = "Not installed"
             lines.append(f"• {k}: {p} [{status}]")
-        messagebox.showinfo("Driver Library Check", "\n".join(lines)[:3500], parent=self.dialog)
+        messagebox.showinfo("macOS Driver Inspection", "\n".join(lines)[:3500], parent=self.dialog)
 
     def _open_whatsapp_support(self):
         msg = urllib.parse.quote("Hello A B INFOTECH Team, I need technical assistance with macOS Token Driver Setup.")
@@ -14294,7 +14137,7 @@ class VisualPdfSignerApp:
 
             self.loaded_certs = []
 
-            lib = pkcs11.lib(driver)
+            lib = _safe_pkcs11_lib(driver)
 
             for slot in lib.get_slots(token_present=True):
 
@@ -14669,15 +14512,7 @@ class VisualPdfSignerApp:
 
             save_signature_settings(self)
 
-            if CURRENT_OS == 'Windows':
 
-                try:
-
-                    configure_adobe_acrobat_trust()
-
-                except Exception:
-
-                    pass
 
 
 
@@ -15240,6 +15075,29 @@ class VisualPdfSignerApp:
 
 # ==========================================
 
+
+def _run_smoke_test():
+    """Verifies imports, driver map initialization, and Local API Server HTTP /api/health."""
+    try:
+        assert isinstance(DRIVER_MAP, dict), "DRIVER_MAP missing"
+        ok, msg = local_api_server.start()
+        if not ok and "already in use" not in str(msg).lower():
+            raise RuntimeError(f"LocalApiServer failed to start: {msg}")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:5000/api/health", timeout=4) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Unexpected health status: {resp.status}")
+        finally:
+            try:
+                local_api_server.stop()
+            except Exception:
+                pass
+        print("SMOKE_TEST_OK")
+        sys.exit(0)
+    except Exception as e:
+        print(f"SMOKE_TEST_FAILED: {e}")
+        sys.exit(1)
+
 _app_instance_lock_fp = None
 
 def check_single_instance():
@@ -15274,10 +15132,15 @@ def check_single_instance():
 def main():
     global gui_root, gui_app, TRAY_ACTIVE
 
+    if any(arg.lower() == '--smoke-test' for arg in sys.argv[1:]):
+        _run_smoke_test()
+
     is_bg = any(arg.lower() in ['--background', '--tray', '--minimized', '--autostart', '-b'] for arg in sys.argv[1:])
 
     if check_single_instance():
         sys.exit(0)
+
+    local_api_server.start()
 
     gui_root = tk.Tk()
     if is_bg:
@@ -15287,8 +15150,8 @@ def main():
             pass
     gui_app = VisualPdfSignerApp(gui_root)
 
-    if gui_app.server_autostart_var.get():
-        local_api_server.start()
+    if not gui_app.server_autostart_var.get():
+        local_api_server.stop()
 
     if gui_app.auto_check_updates_var.get():
         gui_root.after(4000, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=True))

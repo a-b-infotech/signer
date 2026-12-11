@@ -24,20 +24,28 @@ if [ -d "$SCRIPT_DIR/Abinfo_Signer_Offline.app" ]; then
   [ -f "$SCRIPT_DIR/icon.png" ] && sudo cp -f "$SCRIPT_DIR/icon.png" "$APP_MACOS_DIR/" || true
 fi
 
-# 3. Install macOS .dylib and OpenSC token drivers only (no .dll, no Linux .so)
+# 3. Install real macOS .dylib and OpenSC drivers only (no .dll, no Linux .so, no stub overwrite)
 echo "Installing macOS token drivers..."
 sudo rm -rf "$APP_MACOS_DIR/drivers/windows" "$APP_MACOS_DIR/drivers/linux" "$APP_MACOS_DIR/drivers/android"
 sudo mkdir -p "$APP_DRV_DIR"
 sudo mkdir -p "/usr/local/lib"
 
+copy_real_mac_drv() {
+  local src_dir="$1"
+  for drv_file in "$src_dir"/*.dylib "$src_dir"/opensc-pkcs11.so; do
+    [ -f "$drv_file" ] || continue
+    local sz
+    sz=$(wc -c < "$drv_file" 2>/dev/null || echo 0)
+    if [ "$sz" -ge 40000 ]; then
+      sudo cp -f "$drv_file" "$APP_DRV_DIR/" 2>/dev/null || true
+      sudo cp -n "$drv_file" "/usr/local/lib/" 2>/dev/null || true
+    fi
+  done
+}
 if [ -d "$SCRIPT_DIR/drivers/macos" ]; then
-  sudo cp -f "$SCRIPT_DIR"/drivers/macos/*.dylib "$APP_DRV_DIR/" 2>/dev/null || true
-  sudo cp -f "$SCRIPT_DIR"/drivers/macos/opensc-pkcs11.so "$APP_DRV_DIR/" 2>/dev/null || true
-  sudo cp -f "$SCRIPT_DIR"/drivers/macos/*.dylib "/usr/local/lib/" 2>/dev/null || true
-  sudo cp -f "$SCRIPT_DIR"/drivers/macos/opensc-pkcs11.so "/usr/local/lib/" 2>/dev/null || true
+  copy_real_mac_drv "$SCRIPT_DIR/drivers/macos"
 elif [ -d "$SCRIPT_DIR/drivers" ]; then
-  sudo cp -f "$SCRIPT_DIR"/drivers/*.dylib "$APP_DRV_DIR/" 2>/dev/null || true
-  sudo cp -f "$SCRIPT_DIR"/drivers/*.dylib "/usr/local/lib/" 2>/dev/null || true
+  copy_real_mac_drv "$SCRIPT_DIR/drivers"
 fi
 
 # Strip quarantine attributes & ad-hoc sign for Apple Silicon / Gatekeeper
@@ -77,6 +85,11 @@ EOF
 
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
 launchctl load -w "$PLIST_PATH" 2>/dev/null || true
+
+# 5. Verify smoke test
+if "$APP_MACOS_DIR/Abinfo_Signer_Offline" --smoke-test 2>/dev/null; then
+  echo "✓ Self-test passed (App & Local API Server OK)"
+fi
 
 echo "✓ A B INFOTECH SIGNER OFFLINE (macOS) installed successfully!"
 echo "You can open it from /Applications or Launchpad."

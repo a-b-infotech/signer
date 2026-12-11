@@ -69,22 +69,12 @@ import subprocess
 
 
 # OS Detection
-
-CURRENT_OS = platform.system()  # 'Windows', 'Darwin' (macOS), or 'Linux'
-
-
+CURRENT_OS = "Linux"
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
-
-# Ensure Linux PKCS#11 drivers can locate shared dependencies cleanly
-if '/opt/abinfo-signer/drivers/linux' not in os.environ.get('LD_LIBRARY_PATH', ''):
-    _cur_ld = os.environ.get('LD_LIBRARY_PATH', '')
-    _extra_ld = '/opt/abinfo-signer/drivers/linux:/usr/lib:/usr/lib/x86_64-linux-gnu:/usr/local/lib'
-    os.environ['LD_LIBRARY_PATH'] = f'{_extra_ld}:{_cur_ld}' if _cur_ld else _extra_ld
-
 
 
 # GUI & Visual Components
@@ -148,11 +138,6 @@ except ImportError:
 try:
 
     import pystray
-    for _b in ('pystray._appindicator', 'pystray._gtk', 'pystray._xorg'):
-        try:
-            __import__(_b)
-        except Exception:
-            pass
     from pystray import MenuItem as item
 
 except ImportError:
@@ -825,6 +810,16 @@ try:
 
         return None, None, None, None
 
+    def _safe_pkcs11_lib(driver_path):
+        if not driver_path or not os.path.isfile(driver_path):
+            raise FileNotFoundError(f"PKCS#11 driver library not found: {driver_path}")
+        if os.path.getsize(driver_path) < 8192:
+            raise ValueError(
+                f"Driver '{os.path.basename(driver_path)}' is a placeholder stub. "
+                "Please install the official Linux .so driver for your USB token (or install 'opensc' / select a real .so file in Settings -> Token Drivers)."
+            )
+        return pkcs11.lib(driver_path)
+
     def _open_token_session_for_cert(driver_path, pin, cert_alias=None):
         """
         Searches across ALL slots where a token is present, opens with PIN,
@@ -832,7 +827,7 @@ try:
         If the token is split across virtual/reader slots (as on mToken / CryptoID),
         it tests all slots until the certificate and session are established.
         """
-        lib = pkcs11.lib(driver_path)
+        lib = _safe_pkcs11_lib(driver_path)
         slots = []
         try:
             slots = list(lib.get_slots(token_present=True))
@@ -900,11 +895,11 @@ try:
     INSTALL_DIR = os.path.dirname(os.path.realpath(sys.executable)) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
 except Exception:
     INSTALL_DIR = os.path.dirname(os.path.abspath(__file__))
-SYSTEM_APP_DIRS = ["/opt/abinfo-signer"]
+EXTRA_RESOURCE_DIRS = ["/opt/abinfo-signer"]
 
 def _get_resource_dirs():
     dirs = []
-    for d in [BUNDLE_DIR, INSTALL_DIR, os.path.dirname(os.path.abspath(__file__))] + SYSTEM_APP_DIRS + [APP_DIR, os.getcwd()]:
+    for d in [BUNDLE_DIR, INSTALL_DIR, os.path.dirname(os.path.abspath(__file__))] + EXTRA_RESOURCE_DIRS + [APP_DIR, os.getcwd()]:
         if d and d not in dirs and os.path.isdir(d):
             dirs.append(d)
     return dirs
@@ -925,20 +920,7 @@ TRAY_ACTIVE = False
 
 
 if not os.path.exists(APP_DIR):
-
     os.makedirs(APP_DIR, exist_ok=True)
-
-    try:
-
-        if CURRENT_OS == 'Windows':
-
-            ctypes.windll.kernel32.SetFileAttributesW(APP_DIR, 0x02)
-
-    except Exception:
-
-        pass
-
-
 
 LOG_FILE = os.path.join(APP_DIR, 'signer_app.log')
 
@@ -1156,8 +1138,7 @@ def load_signature_settings(app):
 
 
 
-# Cross-platform typography helper
-
+# Linux typography helper
 def get_sys_font(size=9, weight="normal"):
     return ("DejaVu Sans", size, weight)
 
@@ -1188,7 +1169,7 @@ def load_abinfotech_logo(max_size=(160, 140)):
 
 
 def apply_app_icon(window):
-    """Apply high-res A B INFOTECH PNG icon to any Tk / Toplevel window on Linux."""
+    """Apply high-res A B INFOTECH PNG icon to Tk / Toplevel windows on Linux."""
     if not window:
         return
     try:
@@ -1297,7 +1278,7 @@ class LicenseManager:
 
         icon_binary = b""
 
-        target_icon = _find_resource_file("app_icon.png", "icon.png", "app_icon.ico", "icon.ico") or ""
+        target_icon = _find_resource_file("app_icon.png", "icon.png") or ""
 
         if os.path.exists(target_icon):
 
@@ -1317,15 +1298,7 @@ class LicenseManager:
 
 
 
-        if os.path.exists(LicenseManager.LICENSE_FILE) and CURRENT_OS == 'Windows':
-
-            try:
-
-                ctypes.windll.kernel32.SetFileAttributesW(LicenseManager.LICENSE_FILE, 0x80)
-
-            except Exception:
-
-                pass
+        
 
 
 
@@ -1343,15 +1316,7 @@ class LicenseManager:
 
 
 
-        if CURRENT_OS == 'Windows':
-
-            try:
-
-                ctypes.windll.kernel32.SetFileAttributesW(LicenseManager.LICENSE_FILE, 0x02)
-
-            except Exception:
-
-                pass
+        
 
 
 
@@ -1613,7 +1578,7 @@ class LicenseManager:
 
             try:
 
-                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) A B INFOTECH Suite'})
+                req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) A B INFOTECH Suite'})
 
                 with urllib.request.urlopen(req, timeout=3.0) as resp:
 
@@ -1719,51 +1684,43 @@ class LicenseManager:
 
 # ==========================================
 
+def _is_real_linux_so(path):
+    try:
+        return bool(path) and os.path.isfile(path) and path.lower().endswith('.so') and os.path.getsize(path) >= 8192
+    except Exception:
+        return False
+
+
 def _pick_best_pkcs11_dll(candidates):
     """
-    Selects the best matching PKCS#11 driver from candidate list.
-    First checks if the driver exists and loads cleanly via pkcs11, then falls back to first existing.
+    Safely selects the best existing Linux PKCS#11 .so driver WITHOUT calling C_Initialize
+    in-process at startup (preventing SIGSEGV from placeholder stubs or missing vendor hardware).
+    Real vendor/OpenSC libraries (>= 8 KB) are always preferred over placeholders.
     """
-    valid_exts = ('.dll', '.so', '.dylib')
     for p in candidates:
-        if not p: continue
-        target = p
-        if target.lower().endswith('.sig'):
-            target = target[:-4] + '.dll'
-        if os.path.exists(target) and target.lower().endswith(valid_exts):
-            try:
-                pkcs11.lib(target)
-                return target
-            except Exception:
-                pass
+        if _is_real_linux_so(p):
+            return p
     for p in candidates:
-        if not p: continue
-        target = p
-        if target.lower().endswith('.sig'):
-            target = target[:-4] + '.dll'
-        if os.path.exists(target) and target.lower().endswith(valid_exts):
-            return target
-    for p in candidates:
-        if p and os.path.exists(p):
+        if p and os.path.isfile(p) and p.lower().endswith('.so'):
             return p
     return candidates[0] if candidates else ""
 
 
-
 def _linux_driver_candidates(*filenames):
     cands = []
+    # Check real system-installed drivers FIRST so system OpenSC / vendor drivers take precedence
     search_dirs = [
+        "/usr/lib/x86_64-linux-gnu/pkcs11",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64/pkcs11",
+        "/usr/lib64",
+        "/usr/lib/pkcs11",
+        "/usr/lib",
+        "/usr/local/lib",
         os.path.join(INSTALL_DIR, "drivers", "linux"),
-        os.path.join(INSTALL_DIR, "drivers"),
         "/opt/abinfo-signer/drivers/linux",
         os.path.join(BUNDLE_DIR, "drivers", "linux"),
         os.path.join(APP_DIR, "drivers", "linux"),
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu/pkcs11",
-        "/usr/lib64",
-        "/usr/lib",
-        "/usr/local/lib",
-        "/usr/lib/pkcs11",
     ]
     for d in search_dirs:
         if not d:
@@ -1786,18 +1743,18 @@ def find_innait_driver_path():
 
 
 def find_mtoken_driver_path():
-    candidates = _linux_driver_candidates("libcryptoid_pkcs11.so") + [
+    candidates = [
         "/opt/CryptoID/x64/lib/libcryptoid_pkcs11.so",
         "/opt/CryptoID/lib/libcryptoid_pkcs11.so",
-    ]
+    ] + _linux_driver_candidates("libcryptoid_pkcs11.so")
     return _pick_best_pkcs11_dll(candidates)
 
 
 def find_proxkey_driver_path():
-    candidates = _linux_driver_candidates("libWatchdataPKCS11.so", "libwdpkcs.so") + [
+    candidates = [
         "/usr/lib/WatchData/ProxKey/lib/libWatchdataPKCS11.so",
         "/usr/lib/WatchData/lib/libWatchdataPKCS11.so",
-    ]
+    ] + _linux_driver_candidates("libWatchdataPKCS11.so", "libwdpkcs.so")
     return _pick_best_pkcs11_dll(candidates)
 
 
@@ -1823,11 +1780,11 @@ def save_custom_driver(name, path):
 
 def get_platform_drivers():
     drivers = {}
-    epass = find_epass_driver_path() or "/opt/abinfo-signer/drivers/linux/libhyp2003.so"
-    proxkey = find_proxkey_driver_path() or "/opt/abinfo-signer/drivers/linux/libWatchdataPKCS11.so"
-    mtoken = find_mtoken_driver_path() or "/opt/abinfo-signer/drivers/linux/libcryptoid_pkcs11.so"
-    innait = find_innait_driver_path() or "/opt/abinfo-signer/drivers/linux/libinnait_pkcs11.so"
-    opensc = _pick_best_pkcs11_dll(_linux_driver_candidates("opensc-pkcs11.so")) or "/opt/abinfo-signer/drivers/linux/opensc-pkcs11.so"
+    epass = find_epass_driver_path() or "/usr/lib/libcastle.so"
+    proxkey = find_proxkey_driver_path() or "/usr/lib/libWatchdataPKCS11.so"
+    mtoken = find_mtoken_driver_path() or "/usr/lib/libcryptoid_pkcs11.so"
+    innait = find_innait_driver_path() or "/usr/lib/libinnait_pkcs11.so"
+    opensc = _pick_best_pkcs11_dll(_linux_driver_candidates("opensc-pkcs11.so")) or "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so"
 
     drivers["ePass2003 / HyperPKI (HYP2003) Token"] = epass
     drivers["ePass2003 / HyperPKI Token"] = epass
@@ -1868,7 +1825,7 @@ def resolve_driver_path(driver_name=""):
     if any(k in dl for k in ['inna', 'precision']):
         return find_innait_driver_path() or d_map.get("InnaIT / Precision Biometric Token", "")
     if 'opensc' in dl:
-        return d_map.get("Generic OpenSC", "") or d_map.get("OpenSC (Linux)", "") or d_map.get("OpenSC (macOS)", "")
+        return d_map.get("Generic OpenSC", "") or d_map.get("OpenSC (Linux)", "")
 
     if os.path.exists(driver_name):
         return driver_name
@@ -1900,10 +1857,7 @@ server_config = {
 
 
 def convert_docx_to_pdf_bytes(docx_path):
-    """
-    Converts a Word document (.docx or .doc) to PDF bytes on Linux.
-    Tries LibreOffice headless if installed, otherwise uses python-docx + ReportLab.
-    """
+    """Converts a Word document (.docx or .doc) to PDF bytes on Linux."""
     import shutil
     soffice = shutil.which("libreoffice") or shutil.which("soffice")
     if soffice:
@@ -2928,172 +2882,62 @@ def get_bbox_bg_color(page_or_pix, bbox, page_rect=None):
 
 
 def safe_insert_pdf_text(page, point_or_rect, text, font_family="Helvetica", fontsize=10.0, color=(0.0, 0.0, 0.0), bold=False, italic=False, underline=False, bg_color=None, align=0, is_box=False, render_mode=0, opacity=1.0):
-
-    """
-
-    Safely inserts text into a PyMuPDF page with 100% guarantee against 'need font file or buffer' errors.
-
-    Automatically handles Base-14 fonts, Windows system fonts, alignment, underline, background fill,
-
-    and Unicode fallback with overflow deficit handling.
-
-    """
-
+    """Safely inserts text into a PyMuPDF page on Linux using Linux TrueType fonts and Base-14 PDF fonts."""
     fam = str(font_family).lower()
-
-    if any(k in fam for k in ("times", "serif", "roman")):
-
+    if any(k in fam for k in ("times", "serif", "roman", "georgia")):
         fn = "tibi" if (bold and italic) else ("tibo" if bold else ("tiit" if italic else "tiro"))
-
-        win_ttf = "timesbi.ttf" if (bold and italic) else ("timesbd.ttf" if bold else ("timesi.ttf" if italic else "times.ttf"))
-
+        lin_ttfs = [
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf" if (bold and italic) else (
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf" if bold else (
+                    "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf" if italic else "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"
+                )
+            ),
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ]
     elif any(k in fam for k in ("courier", "mono", "typewriter", "consolas")):
-
         fn = "cobi" if (bold and italic) else ("cobo" if bold else ("coit" if italic else "cour"))
-
-        win_ttf = "courbi.ttf" if (bold and italic) else ("courbd.ttf" if bold else ("couri.ttf" if italic else "cour.ttf"))
-
-    elif "calibri" in fam:
-
+        lin_ttfs = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ]
+    else:
         fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "calibriz.ttf" if (bold and italic) else ("calibrib.ttf" if bold else ("calibrii.ttf" if italic else "calibri.ttf"))
-
-    elif "segoe" in fam:
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "segoeuiz.ttf" if (bold and italic) else ("segoeuib.ttf" if bold else ("segoeuii.ttf" if italic else "segoeui.ttf"))
-
-    elif "georgia" in fam:
-
-        fn = "tibi" if (bold and italic) else ("tibo" if bold else ("tiit" if italic else "tiro"))
-
-        win_ttf = "georgiaz.ttf" if (bold and italic) else ("georgiab.ttf" if bold else ("georgiai.ttf" if italic else "georgia.ttf"))
-
-    elif "verdana" in fam:
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "verdanaz.ttf" if (bold and italic) else ("verdanab.ttf" if bold else ("verdanai.ttf" if italic else "verdana.ttf"))
-
-    else:  # Helvetica / Arial / Default Sans
-
-        fn = "hebi" if (bold and italic) else ("hebo" if bold else ("heit" if italic else "helv"))
-
-        win_ttf = "arialbi.ttf" if (bold and italic) else ("arialbd.ttf" if bold else ("ariali.ttf" if italic else "arial.ttf"))
-
-
-
-    win_fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-
-    specific_win_font = os.path.join(win_fonts_dir, win_ttf)
-
-    fallback_arial = os.path.join(win_fonts_dir, "arial.ttf")
-
-
-
-    # If background color requested, draw filled background box
+        lin_ttfs = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
 
     if bg_color and is_box and isinstance(point_or_rect, fitz.Rect):
-
         try:
-
             page.draw_rect(point_or_rect, color=bg_color, fill=bg_color, fill_opacity=opacity)
-
         except Exception:
-
             pass
-
-
 
     success = False
-
-
-
-    # 1. Try Windows TrueType font matching requested style (best fidelity & Unicode coverage)
-
-    if os.path.exists(specific_win_font):
-
+    chosen_ttf = next((p for p in lin_ttfs if os.path.exists(p)), None)
+    if chosen_ttf:
         try:
-
             if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontfile=specific_win_font, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
+                if page.insert_textbox(point_or_rect, text, fontfile=chosen_ttf, fontsize=fontsize, color=color, align=align, render_mode=render_mode) >= 0:
                     success = True
-
             else:
-
                 pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
-                page.insert_text(pt, text, fontfile=specific_win_font, fontsize=fontsize, color=color, render_mode=render_mode)
-
+                page.insert_text(pt, text, fontfile=chosen_ttf, fontsize=fontsize, color=color, render_mode=render_mode)
                 success = True
-
         except Exception:
-
             pass
-
-
-
-    # 2. Try standard Base-14 font code (guaranteed built into all PDF engines, zero fontfile needed)
 
     if not success:
-
         try:
-
             if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontname=fn, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
+                if page.insert_textbox(point_or_rect, text, fontname=fn, fontsize=fontsize, color=color, align=align, render_mode=render_mode) >= 0:
                     success = True
-
             else:
-
                 pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
                 page.insert_text(pt, text, fontname=fn, fontsize=fontsize, color=color, render_mode=render_mode)
-
                 success = True
-
         except Exception:
-
             pass
-
-
-
-    # 3. Try Windows Arial (universal Unicode support for special symbols / non-latin)
-
-    if not success and os.path.exists(fallback_arial):
-
-        try:
-
-            if is_box and isinstance(point_or_rect, fitz.Rect):
-
-                rc = page.insert_textbox(point_or_rect, text, fontfile=fallback_arial, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
-
-                if rc >= 0:
-
-                    success = True
-
-            else:
-
-                pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
-
-                page.insert_text(pt, text, fontfile=fallback_arial, fontsize=fontsize, color=color, render_mode=render_mode)
-
-                success = True
-
-        except Exception:
-
-            pass
-
-
 
     # 4. Universal line-by-line fallback with standard Base-14 Helvetica
 
@@ -4744,9 +4588,7 @@ class LocalApiServerManager:
 
 
 class SoftwareUpdateManager:
-    """
-    Automated version checker & Linux update portal integration.
-    """
+    """Automated version checker & Linux update portal integration."""
     _is_downloading = False
 
     @staticmethod
@@ -5192,7 +5034,7 @@ def api_certs():
 
         try:
 
-            lib = pkcs11.lib(server_config['driver_path'])
+            lib = _safe_pkcs11_lib(server_config['driver_path'])
 
             for slot in lib.get_slots(token_present=True):
 
@@ -6093,7 +5935,7 @@ class AddTextDialog:
 
         tk.Label(fmt_frame, text="Font:", font=get_sys_font(8, "bold"), bg="#F8FAFC").pack(side=tk.LEFT, padx=(0, 2))
 
-        ttk.Combobox(fmt_frame, textvariable=self.font_var, values=["Helvetica", "Arial", "Times-Roman", "Courier", "Calibri", "Segoe UI"], width=11, state="readonly", font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Combobox(fmt_frame, textvariable=self.font_var, values=["Helvetica", "Arial", "Times-Roman", "Courier", "DejaVu Sans"], width=11, state="readonly", font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 6))
 
 
 
@@ -6639,7 +6481,7 @@ class PdfVirtualEditor(tk.Frame):
 
             tk.Label(self.submenu_frame, text="Font:", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT)
 
-            fonts = ["Helvetica", "Arial", "Times-Roman", "Courier", "Calibri", "Segoe UI", "Georgia", "Verdana", "Impact", "Comic Sans MS"]
+            fonts = ["Helvetica", "Arial", "Times-Roman", "Courier", "Georgia", "Verdana", "Impact", "Comic Sans MS"]
 
             self.combo_font = ttk.Combobox(self.submenu_frame, textvariable=self.font_family_var, values=fonts, width=12, state="readonly", font=get_sys_font(8))
 
@@ -10497,7 +10339,7 @@ class TokenDriverShortcutsDialog:
         c2 = tk.Frame(outer, bg="#FFFFFF", relief=tk.RAISED, bd=1, padx=12, pady=10)
         c2.pack(fill=tk.X, pady=(0, 10))
         tk.Label(c2, text="1. Linux Smart Card Diagnostics & Token Tools", font=get_sys_font(10, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 4))
-        tk.Label(c2, text="Inspect USB Smart Card readers (pcscd / OpenSC) or launch installed Linux token utilities:", font=get_sys_font(8), fg="#64748B", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 6))
+        tk.Label(c2, text="Inspect USB Smart Card readers (pcscd / OpenSC) or manage custom Linux .so drivers:", font=get_sys_font(8), fg="#64748B", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 6))
 
         c2_grid = tk.Frame(c2, bg="#FFFFFF")
         c2_grid.pack(fill=tk.X)
@@ -10531,26 +10373,23 @@ class TokenDriverShortcutsDialog:
             return str(e)
 
     def _check_linux_readers(self):
-        report = []
-        report.append("=== PC/SC Daemon Status (pcscd) ===")
-        report.append(self._run_diag_cmd("systemctl is-active pcscd || pgrep -a pcscd || echo 'pcscd not detected'").strip())
-        report.append("\n=== OpenSC Smart Card Readers ===")
-        report.append(self._run_diag_cmd("opensc-tool --list-readers 2>&1 || echo 'opensc-tool not installed'").strip())
-        report.append("\n=== USB Smart Card Devices (lsusb) ===")
-        report.append(self._run_diag_cmd("lsusb 2>&1 | head -n 25").strip())
-        report.append("\n=== Bundled Linux Drivers ===")
-        for d in ["/opt/abinfo-signer/drivers/linux", os.path.join(INSTALL_DIR, "drivers", "linux")]:
-            if os.path.isdir(d):
-                report.append(f"{d}: " + ", ".join(sorted(os.listdir(d))))
+        report = [
+            "=== PC/SC Daemon Status (pcscd) ===",
+            self._run_diag_cmd("systemctl is-active pcscd || pgrep -a pcscd || echo 'pcscd not detected'").strip(),
+            "\n=== OpenSC Smart Card Readers ===",
+            self._run_diag_cmd("opensc-tool --list-readers 2>&1 || echo 'opensc-tool not installed'").strip(),
+            "\n=== USB Devices (lsusb) ===",
+            self._run_diag_cmd("lsusb 2>&1 | head -n 25").strip(),
+        ]
         messagebox.showinfo("Linux Smart Card Diagnostics", "\n".join(report)[:3500], parent=self.dialog)
 
     def _restart_pcscd(self):
         try:
             res = subprocess.run(["pkexec", "systemctl", "restart", "pcscd"], capture_output=True, text=True, timeout=20)
             if res.returncode == 0:
-                messagebox.showinfo("Success", "PC/SC Smart Card Daemon (pcscd) restarted successfully!\nPlease re-insert your USB token and click Refresh.", parent=self.dialog)
+                messagebox.showinfo("Success", "PC/SC Smart Card Daemon (pcscd) restarted successfully!", parent=self.dialog)
             else:
-                messagebox.showwarning("Notice", f"Could not restart pcscd automatically.\nRun in terminal: sudo systemctl restart pcscd\n\n{res.stderr}", parent=self.dialog)
+                messagebox.showwarning("Notice", f"Run in terminal: sudo systemctl restart pcscd\n\n{res.stderr}", parent=self.dialog)
             if self.main_app:
                 self.main_app.load_token_certificates()
         except Exception as e:
@@ -10781,7 +10620,7 @@ class BatchFolderDialog:
 
 class SettingsDialog:
 
-    """Unified Settings Dialog for License & Token Drivers with Windows Hardware Diagnostics."""
+    """Unified Settings Dialog for License & Token Drivers with Linux Hardware Diagnostics."""
 
     def __init__(self, parent, main_app, initial_tab=None):
 
@@ -11032,7 +10871,7 @@ class SettingsDialog:
 
         tk.Label(ver_box, text=f"Installed Version: v{APP_VERSION} PRO SUITE", font=get_sys_font(10, "bold"), fg="#047857", bg="#F0FDF4").pack(anchor=tk.W)
 
-        tk.Label(ver_box, text=f"Build Channel: Official Linux 64-bit Stable Release  |  OS: {CURRENT_OS}", font=get_sys_font(8), fg="#065F46", bg="#F0FDF4").pack(anchor=tk.W, pady=(2, 0))
+        tk.Label(ver_box, text=f"Build Channel: Official Linux 64-bit Stable Release  |  OS: Linux", font=get_sys_font(8), fg="#065F46", bg="#F0FDF4").pack(anchor=tk.W, pady=(2, 0))
 
 
 
@@ -11317,15 +11156,15 @@ class SettingsDialog:
         c1_grid.pack(fill=tk.X)
         ttk.Button(c1_grid, text="🔍 List Smart Card Readers & USB", style="Tool3D.TButton", command=self._check_linux_readers).grid(row=0, column=0, sticky="ew", padx=3, pady=3)
         ttk.Button(c1_grid, text="🔄 Restart PC/SC Daemon (pcscd)", style="Primary3D.TButton", command=self._restart_pcscd).grid(row=0, column=1, sticky="ew", padx=3, pady=3)
-        ttk.Button(c1_grid, text="📁 Open Bundled .so Drivers", style="Tool3D.TButton", command=self._open_drivers_folder).grid(row=1, column=0, sticky="ew", padx=3, pady=3)
-        ttk.Button(c1_grid, text="🧪 Test Token Driver Detection", style="Tool3D.TButton", command=self._test_driver_libs).grid(row=1, column=1, sticky="ew", padx=3, pady=3)
+        ttk.Button(c1_grid, text="📁 Open Bundled Drivers Folder", style="Tool3D.TButton", command=self._open_drivers_folder).grid(row=1, column=0, sticky="ew", padx=3, pady=3)
+        ttk.Button(c1_grid, text="🧪 Inspect Configured .so Drivers", style="Tool3D.TButton", command=self._test_driver_libs).grid(row=1, column=1, sticky="ew", padx=3, pady=3)
         c1_grid.columnconfigure(0, weight=1)
         c1_grid.columnconfigure(1, weight=1)
 
         c2 = tk.Frame(scroll_frame, bg="#F0F9FF", relief=tk.SOLID, bd=1, padx=12, pady=10)
         c2.pack(fill=tk.X, padx=4, pady=(0, 10))
         tk.Label(c2, text="2. Official USB Token Drivers Download & Technical Support", font=get_sys_font(10, "bold"), fg="#0369A1", bg="#F0F9FF").pack(anchor=tk.W, pady=(0, 2))
-        tk.Label(c2, text="Download verified drivers or get instant technical support for Linux:", font=get_sys_font(8), fg="#0284C7", bg="#F0F9FF").pack(anchor=tk.W, pady=(0, 6))
+        tk.Label(c2, text="Download verified Linux drivers or get instant technical support:", font=get_sys_font(8), fg="#0284C7", bg="#F0F9FF").pack(anchor=tk.W, pady=(0, 6))
 
         c2_btn_row = tk.Frame(c2, bg="#F0F9FF")
         c2_btn_row.pack(fill=tk.X)
@@ -11380,16 +11219,13 @@ class SettingsDialog:
         for k, p in dmap.items():
             if not p or p == "__CUSTOM__":
                 continue
-            exists = os.path.exists(p)
-            status = "Found" if exists else "Missing"
-            if exists:
-                try:
-                    pkcs11.lib(p)
-                    status = "Loaded OK"
-                except Exception as ex:
-                    status = f"Load error: {ex}"
+            if os.path.isfile(p):
+                sz = os.path.getsize(p)
+                status = f"Ready ({sz // 1024} KB)" if sz >= 8192 else "Placeholder/Install vendor .so"
+            else:
+                status = "Not installed"
             lines.append(f"• {k}: {p} [{status}]")
-        messagebox.showinfo("Driver Library Check", "\n".join(lines)[:3500], parent=self.dialog)
+        messagebox.showinfo("Linux Driver Inspection", "\n".join(lines)[:3500], parent=self.dialog)
 
     def _open_whatsapp_support(self):
         msg = urllib.parse.quote("Hello A B INFOTECH Team, I need technical assistance with Linux Token Driver Setup.")
@@ -14361,7 +14197,7 @@ class VisualPdfSignerApp:
 
             self.loaded_certs = []
 
-            lib = pkcs11.lib(driver)
+            lib = _safe_pkcs11_lib(driver)
 
             for slot in lib.get_slots(token_present=True):
 
@@ -14736,15 +14572,7 @@ class VisualPdfSignerApp:
 
             save_signature_settings(self)
 
-            if CURRENT_OS == 'Windows':
 
-                try:
-
-                    configure_adobe_acrobat_trust()
-
-                except Exception:
-
-                    pass
 
 
 
@@ -15307,6 +15135,29 @@ class VisualPdfSignerApp:
 
 # ==========================================
 
+
+def _run_smoke_test():
+    """Verifies imports, driver map initialization, and Local API Server HTTP /api/health."""
+    try:
+        assert isinstance(DRIVER_MAP, dict), "DRIVER_MAP missing"
+        ok, msg = local_api_server.start()
+        if not ok and "already in use" not in str(msg).lower():
+            raise RuntimeError(f"LocalApiServer failed to start: {msg}")
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:5000/api/health", timeout=4) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Unexpected health status: {resp.status}")
+        finally:
+            try:
+                local_api_server.stop()
+            except Exception:
+                pass
+        print("SMOKE_TEST_OK")
+        sys.exit(0)
+    except Exception as e:
+        print(f"SMOKE_TEST_FAILED: {e}")
+        sys.exit(1)
+
 _app_instance_lock_fp = None
 
 def check_single_instance():
@@ -15341,26 +15192,49 @@ def check_single_instance():
 def main():
     global gui_root, gui_app, TRAY_ACTIVE
 
+    if any(arg.lower() == '--smoke-test' for arg in sys.argv[1:]):
+        _run_smoke_test()
+
     is_bg = any(arg.lower() in ['--background', '--tray', '--minimized', '--autostart', '-b'] for arg in sys.argv[1:])
 
     if check_single_instance():
         sys.exit(0)
 
-    gui_root = tk.Tk()
+    # Start Local API Server early so web integrations work even if desktop GUI/tray is still initializing
+    local_api_server.start()
+
+    # Wait briefly for DISPLAY if launched very early by desktop session autostart
+    gui_root = None
+    max_attempts = 6 if is_bg else 1
+    for attempt in range(max_attempts):
+        try:
+            gui_root = tk.Tk()
+            break
+        except Exception as tk_err:
+            logger.warning(f"Tk display init attempt {attempt + 1}/{max_attempts}: {tk_err}")
+            if attempt + 1 < max_attempts:
+                time.sleep(1.5)
+    if gui_root is None:
+        logger.warning("Running headless Local API Server only (no X11/Wayland display available).")
+        while local_api_server.is_running:
+            time.sleep(2)
+        return
+
     if is_bg:
         try:
             gui_root.withdraw()
         except Exception:
             pass
+
     gui_app = VisualPdfSignerApp(gui_root)
 
-    if gui_app.server_autostart_var.get():
-        local_api_server.start()
+    if not gui_app.server_autostart_var.get():
+        local_api_server.stop()
 
     if gui_app.auto_check_updates_var.get():
         gui_root.after(4000, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=True))
 
-    # Linux System Tray Integration (with safe fallback if desktop session lacks XEmbed/AppIndicator)
+    # Linux System Tray Integration (with safe fallback if session lacks XEmbed/AppIndicator)
     if pystray:
         try:
             tray_img_path = _find_resource_file("app_icon.png", "icon.png", "image_546aa0.png")
@@ -15468,7 +15342,6 @@ def main():
             logger.warning(f"Linux system tray unavailable: {e}")
 
     if is_bg and not TRAY_ACTIVE:
-        # Never trap user with an invisible window if tray icon could not be created
         gui_root.after(200, gui_app.show_window)
 
     gui_root.mainloop()
