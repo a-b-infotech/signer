@@ -12546,6 +12546,939 @@ class SettingsDialog:
 
 
 
+
+
+# ==========================================
+# 5.5. MULTI-FORMAT MASK MAKER TOOL (ALL FORMATS)
+# ==========================================
+class MaskMakerFrame(tk.Frame):
+    """
+    A B INFOTECH - Universal Multi-Format Mask Maker Studio:
+    Supports Images (.png, .jpg, .jpeg, .webp, .bmp, .tiff, .gif), Documents (.docx, .doc, .txt),
+    and PDFs (.pdf). Offers Solid, Blur, Pixelate/Mosaic, Crosshatch, Transparent Cutout,
+    Inverted Spotlight Mask, Auto Aadhaar/PAN/Phone/Keyword masking, and exports to ALL formats
+    plus Binary B&W Mask PNG.
+    """
+
+    IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif', '.gif', '.ico', '.ppm', '.pgm', '.pbm'}
+    PDF_EXTS = {'.pdf'}
+    DOC_EXTS = {'.docx', '.doc', '.txt', '.rtf'}
+
+    def __init__(self, parent, main_app=None):
+        super().__init__(parent, bg="#F1F5F9")
+        self.main_app = main_app
+        self.file_path = None
+        self.input_ext = ""
+        self.pages_pil = []      # list of original PIL.Image (RGBA) per page/frame
+        self.pages_text = []     # optional text/fitz cache per page for auto-PII search
+        self._fitz_doc = None
+        self.current_page = 0
+        self.scale = 1.0
+        self._base_scale_fitted = False
+
+        # Mask shapes per page: {page_idx: [dict, ...]}
+        # dict: {shape, mode, color, strength, opacity, coords_norm: [(x0,y0)...] normalized 0..1 relative to image width/height, radius_norm}
+        self.masks_by_page = {}
+        self.undo_stack = []
+        self.redo_stack = []
+
+        self.drag_active = False
+        self.drag_start_canvas = (0, 0)
+        self.current_points_canvas = []
+        self.rubber_id = None
+        self.tk_preview = None
+
+        # Controls
+        self.shape_var = tk.StringVar(value="rect")
+        self.mode_var = tk.StringVar(value="Black Solid")
+        self.mask_color_hex = "#000000"
+        self.strength_var = tk.IntVar(value=18)
+        self.opacity_var = tk.IntVar(value=100)
+        self.invert_var = tk.BooleanVar(value=False)
+        self.search_keyword_var = tk.StringVar(value="")
+        self.export_format_var = tk.StringVar(value="Same as Input Format")
+
+        self._build_ui()
+
+    def _build_ui(self):
+        split = tk.Frame(self, bg="#F1F5F9")
+        split.pack(fill=tk.BOTH, expand=True)
+
+        # LEFT CONTROL PANEL
+        left_outer = tk.Frame(split, bg="#FFFFFF", width=410, relief=tk.RAISED, bd=1)
+        left_outer.pack(side=tk.LEFT, fill=tk.Y)
+        left_outer.pack_propagate(False)
+
+        # Bottom Save Bar (always pinned visible)
+        bot = tk.Frame(left_outer, bg="#FFFFFF", padx=10, pady=8, bd=1, relief=tk.GROOVE)
+        bot.pack(side=tk.BOTTOM, fill=tk.X)
+
+        tk.Label(bot, text="Export / Output Format (All Formats):", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W)
+        fmt_choices = [
+            "Same as Input Format",
+            "PNG Image (.png)",
+            "JPEG Image (.jpg)",
+            "WEBP Image (.webp)",
+            "TIFF Multi-Page (.tiff)",
+            "BMP Image (.bmp)",
+            "PDF Document (.pdf)",
+            "Word Document (.docx)",
+            "Binary B&W Mask Only (_mask.png)",
+        ]
+        ttk.Combobox(
+            bot, textvariable=self.export_format_var, values=fmt_choices, state="readonly", font=get_sys_font(8)
+        ).pack(fill=tk.X, pady=(2, 6))
+
+        self.lbl_status = tk.Label(bot, text="Open any Image, Word, Text, or PDF file to start masking.", font=get_sys_font(8), fg="#059669", bg="#FFFFFF", wraplength=380, justify="left")
+        self.lbl_status.pack(anchor=tk.W, pady=(0, 6))
+
+        ttk.Button(bot, text="🎭 APPLY MASK & SAVE FILE", style="Primary3D.TButton", command=self.save_masked_output).pack(fill=tk.X, ipady=4)
+
+        # Scrollable Top Controls
+        ctrl_canvas = tk.Canvas(left_outer, bg="#FFFFFF", highlightthickness=0)
+        ctrl_scroll = ttk.Scrollbar(left_outer, orient="vertical", command=ctrl_canvas.yview)
+        left = tk.Frame(ctrl_canvas, bg="#FFFFFF", padx=10, pady=8)
+        left.bind("<Configure>", lambda e: ctrl_canvas.configure(scrollregion=ctrl_canvas.bbox("all")))
+        ctrl_canvas.create_window((0, 0), window=left, anchor="nw", width=390)
+        ctrl_canvas.configure(yscrollcommand=ctrl_scroll.set)
+        ctrl_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ctrl_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Header
+        tk.Label(left, text="🎭 Universal Mask Maker (All Formats)", font=get_sys_font(10, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W)
+        tk.Label(left, text="Mask PNG, JPG, WEBP, BMP, TIFF, GIF, DOCX, TXT, or PDF files.", font=get_sys_font(8), fg="#64748B", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 6))
+
+        # 1. File Picker
+        f_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        f_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(f_card, text="1. Select Input File (Image / Doc / PDF):", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W)
+        self.file_path_var = tk.StringVar()
+        f_row = tk.Frame(f_card, bg="#F8FAFC")
+        f_row.pack(fill=tk.X, pady=(3, 0))
+        ttk.Entry(f_row, textvariable=self.file_path_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(f_row, text="📂 Open File", style="Tool3D.TButton", command=self.browse_input_file).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(f_row, text="❌", style="Tool3D.TButton", width=3, command=self.clear_file).pack(side=tk.RIGHT)
+
+        # 2. Mask Shape & Style
+        s_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        s_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(s_card, text="2. Mask Shape & Effect Style:", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W, pady=(0, 4))
+
+        sh_row = tk.Frame(s_card, bg="#F8FAFC")
+        sh_row.pack(fill=tk.X, pady=(0, 4))
+        for txt, val in [("▬ Rect", "rect"), ("▢ Round", "roundrect"), ("⬭ Circle", "oval"), ("🖌️ Brush", "brush")]:
+            tk.Radiobutton(sh_row, text=txt, variable=self.shape_var, value=val, bg="#F8FAFC", font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 4))
+
+        m_row = tk.Frame(s_card, bg="#F8FAFC")
+        m_row.pack(fill=tk.X, pady=(2, 4))
+        tk.Label(m_row, text="Mask Mode:", font=get_sys_font(8, "bold"), bg="#F8FAFC").pack(side=tk.LEFT)
+        mode_combo = ttk.Combobox(
+            m_row,
+            textvariable=self.mode_var,
+            values=["Black Solid", "White Solid", "Custom Color", "Blur", "Pixelate", "Crosshatch (XXXX)", "Transparent Cutout"],
+            state="readonly",
+            font=get_sys_font(8),
+            width=20,
+        )
+        mode_combo.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        self.btn_color = tk.Button(m_row, text="🎨", bg=self.mask_color_hex, fg="#FFFFFF", width=3, command=self._pick_mask_color)
+        self.btn_color.pack(side=tk.RIGHT)
+
+        sl_row = tk.Frame(s_card, bg="#F8FAFC")
+        sl_row.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(sl_row, text="Strength / Brush:", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT)
+        tk.Scale(sl_row, from_=4, to=48, orient=tk.HORIZONTAL, variable=self.strength_var, bg="#F8FAFC", highlightthickness=0, length=130, command=lambda _=None: self._render_preview()).pack(side=tk.RIGHT)
+
+        op_row = tk.Frame(s_card, bg="#F8FAFC")
+        op_row.pack(fill=tk.X, pady=(0, 2))
+        tk.Label(op_row, text="Opacity %:", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT)
+        tk.Scale(op_row, from_=20, to=100, orient=tk.HORIZONTAL, variable=self.opacity_var, bg="#F8FAFC", highlightthickness=0, length=130, command=lambda _=None: self._render_preview()).pack(side=tk.RIGHT)
+
+        tk.Checkbutton(
+            s_card,
+            text="Invert Mask (Keep ONLY masked regions; hide/erase rest)",
+            variable=self.invert_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8, "bold"),
+            fg="#7C2D12",
+            command=self._render_preview,
+        ).pack(anchor=tk.W, pady=(2, 0))
+
+        # 3. Smart Auto-Mask (Aadhaar, PAN, Phone, Custom Text)
+        a_card = tk.Frame(left, bg="#EFF6FF", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        a_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(a_card, text="3. Smart Auto-Mask (Text / KYC / PII):", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(anchor=tk.W)
+        kw_row = tk.Frame(a_card, bg="#EFF6FF")
+        kw_row.pack(fill=tk.X, pady=(3, 4))
+        ttk.Entry(kw_row, textvariable=self.search_keyword_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(kw_row, text="🔎 Mask Text", style="Tool3D.TButton", command=self.auto_mask_keyword).pack(side=tk.RIGHT)
+
+        pii_row = tk.Frame(a_card, bg="#EFF6FF")
+        pii_row.pack(fill=tk.X)
+        ttk.Button(pii_row, text="🪪 Mask Aadhaar (8 Digits)", style="Tool3D.TButton", command=lambda: self.auto_mask_pattern("aadhaar")).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        ttk.Button(pii_row, text="💳 Mask PAN/Phone", style="Tool3D.TButton", command=lambda: self.auto_mask_pattern("pan_phone")).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+
+        # 4. Active Page Masks List & Edit Actions
+        l_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        l_card.pack(fill=tk.BOTH, expand=True)
+        tk.Label(l_card, text="4. Drawn Mask Regions (Current Page):", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W)
+
+        self.mask_listbox = tk.Listbox(l_card, height=6, font=get_sys_font(8), selectmode=tk.SINGLE)
+        self.mask_listbox.pack(fill=tk.BOTH, expand=True, pady=(3, 4))
+
+        act_row1 = tk.Frame(l_card, bg="#F8FAFC")
+        act_row1.pack(fill=tk.X, pady=(0, 3))
+        ttk.Button(act_row1, text="↩️ Undo", style="Tool3D.TButton", command=self.undo_mask).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        ttk.Button(act_row1, text="↪️ Redo", style="Tool3D.TButton", command=self.redo_mask).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
+        ttk.Button(act_row1, text="🗑️ Delete Selected", style="Tool3D.TButton", command=self.delete_selected_mask).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+
+        act_row2 = tk.Frame(l_card, bg="#F8FAFC")
+        act_row2.pack(fill=tk.X)
+        ttk.Button(act_row2, text="🧹 Clear Page", style="Tool3D.TButton", command=self.clear_current_page_masks).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        ttk.Button(act_row2, text="🧹 Clear All Pages", style="Tool3D.TButton", command=self.clear_all_masks).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+
+        # RIGHT INTERACTIVE CANVAS PANEL
+        right = tk.Frame(split, bg="#CBD5E1")
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        tb = tk.Frame(right, bg="#E2E8F0", padx=8, pady=4, relief=tk.RAISED, bd=1)
+        tb.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(tb, text="📂 Open Any Format", style="Primary3D.TButton", command=self.browse_input_file).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(tb, text="◀ Prev", style="Tool3D.TButton", command=self.prev_page).pack(side=tk.LEFT, padx=2)
+        self.lbl_page = tk.Label(tb, text="Page: 0 / 0", font=get_sys_font(8, "bold"), bg="#E2E8F0", fg="#1E293B")
+        self.lbl_page.pack(side=tk.LEFT, padx=6)
+        ttk.Button(tb, text="Next ▶", style="Tool3D.TButton", command=self.next_page).pack(side=tk.LEFT, padx=2)
+
+        ttk.Button(tb, text="🔍 +", style="Tool3D.TButton", command=lambda: self._adjust_zoom(1.2)).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(tb, text="🔍 -", style="Tool3D.TButton", command=lambda: self._adjust_zoom(0.83)).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(tb, text="Fit", style="Tool3D.TButton", command=self._fit_zoom).pack(side=tk.RIGHT, padx=2)
+        tk.Label(tb, text="Tip: Click & drag directly on the preview to draw mask areas.", font=get_sys_font(8, "italic"), bg="#E2E8F0", fg="#334155").pack(side=tk.RIGHT, padx=10)
+
+        c_wrap = tk.Frame(right, bg="#94A3B8")
+        c_wrap.pack(fill=tk.BOTH, expand=True)
+        self.v_scroll = ttk.Scrollbar(c_wrap, orient=tk.VERTICAL)
+        self.v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.h_scroll = ttk.Scrollbar(c_wrap, orient=tk.HORIZONTAL)
+        self.h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.canvas = tk.Canvas(
+            c_wrap, bg="#64748B", cursor="crosshair",
+            yscrollcommand=self.v_scroll.set, xscrollcommand=self.h_scroll.set
+        )
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.v_scroll.config(command=self.canvas.yview)
+        self.h_scroll.config(command=self.canvas.xview)
+
+        self.canvas.bind("<ButtonPress-1>", self._on_mouse_down)
+        self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
+
+    def _pick_mask_color(self):
+        c = colorchooser.askcolor(color=self.mask_color_hex, title="Pick Mask Fill Color", parent=self)
+        if c and c[1]:
+            self.mask_color_hex = c[1]
+            self.mode_var.set("Custom Color")
+            try:
+                self.btn_color.config(bg=self.mask_color_hex)
+            except Exception:
+                pass
+            self._render_preview()
+
+    def browse_input_file(self):
+        f = filedialog.askopenfilename(
+            title="Select Any File for Masking (Images, Word, Text, PDF)",
+            filetypes=[
+                ("All Supported Formats", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff *.tif *.gif *.docx *.doc *.txt *.pdf"),
+                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff *.tif *.gif"),
+                ("Word & Text Documents", "*.docx *.doc *.txt"),
+                ("PDF Documents", "*.pdf"),
+                ("All Files", "*.*"),
+            ]
+        )
+        if f:
+            self.load_file(f)
+
+    def clear_file(self):
+        self.file_path = None
+        self.file_path_var.set("")
+        self.pages_pil = []
+        self.pages_text = []
+        if self._fitz_doc is not None:
+            try:
+                self._fitz_doc.close()
+            except Exception:
+                pass
+            self._fitz_doc = None
+        self.masks_by_page = {}
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.current_page = 0
+        self.canvas.delete("all")
+        self.lbl_page.config(text="Page: 0 / 0")
+        self.mask_listbox.delete(0, tk.END)
+        self.lbl_status.config(text="Cleared. Open any Image, Word, Text, or PDF file to begin.", fg="#475569")
+
+    def _render_txt_to_pil(self, filepath):
+        from PIL import ImageDraw
+        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        pages = []
+        lines = text.splitlines() or [""]
+        w, h = 1240, 1754
+        margin = 70
+        line_h = 26
+        per_page = max(1, (h - 2 * margin) // line_h)
+        for i in range(0, len(lines), per_page):
+            im = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+            draw = ImageDraw.Draw(im)
+            y = margin
+            for ln in lines[i:i + per_page]:
+                draw.text((margin, y), ln[:140], fill=(15, 23, 42, 255))
+                y += line_h
+            pages.append(im)
+        return pages
+
+    def load_file(self, path):
+        if not path or not os.path.exists(path):
+            messagebox.showerror("Error", f"File not found: {path}")
+            return
+        self.clear_file()
+        self.file_path = path
+        self.file_path_var.set(path)
+        self.input_ext = os.path.splitext(path)[1].lower()
+
+        try:
+            if self.input_ext in self.IMAGE_EXTS:
+                from PIL import ImageOps, ImageSequence
+                im = Image.open(path)
+                try:
+                    im = ImageOps.exif_transpose(im)
+                except Exception:
+                    pass
+                frames = []
+                n_frames = getattr(im, "n_frames", 1)
+                if n_frames > 1:
+                    for frm in ImageSequence.Iterator(im):
+                        frames.append(frm.convert("RGBA"))
+                else:
+                    frames.append(im.convert("RGBA"))
+                self.pages_pil = frames
+            elif self.input_ext in self.PDF_EXTS:
+                self._fitz_doc = fitz.open(path)
+                for pg in self._fitz_doc:
+                    pix = pg.get_pixmap(dpi=180, alpha=True)
+                    im = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+                    self.pages_pil.append(im)
+            elif self.input_ext in ('.docx', '.doc'):
+                pdf_bytes = convert_docx_to_pdf_bytes(path)
+                self._fitz_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                for pg in self._fitz_doc:
+                    pix = pg.get_pixmap(dpi=180, alpha=True)
+                    im = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+                    self.pages_pil.append(im)
+            elif self.input_ext in ('.txt', '.rtf'):
+                self.pages_pil = self._render_txt_to_pil(path)
+            else:
+                # Try PIL first, then PyMuPDF generic open
+                try:
+                    from PIL import ImageOps
+                    im = ImageOps.exif_transpose(Image.open(path)).convert("RGBA")
+                    self.pages_pil = [im]
+                except Exception:
+                    self._fitz_doc = fitz.open(path)
+                    for pg in self._fitz_doc:
+                        pix = pg.get_pixmap(dpi=180, alpha=True)
+                        self.pages_pil.append(Image.frombytes("RGBA", (pix.width, pix.height), pix.samples))
+
+            if not self.pages_pil:
+                raise ValueError("No pages or image frames found in file.")
+
+            self.current_page = 0
+            self._base_scale_fitted = False
+            self._fit_zoom()
+            self.lbl_status.config(
+                text=f"Loaded {os.path.basename(path)} ({len(self.pages_pil)} page(s)) — Draw masks on preview.",
+                fg="#047857"
+            )
+        except Exception as e:
+            logger.error(f"MaskMaker load_file failed: {e}")
+            messagebox.showerror("Load Failed", f"Could not open '{os.path.basename(path)}':\n{e}")
+
+    def _fit_zoom(self):
+        if not self.pages_pil:
+            return
+        im = self.pages_pil[self.current_page]
+        cw = max(500, self.canvas.winfo_width() - 30)
+        ch = max(450, self.canvas.winfo_height() - 30)
+        self.scale = min(cw / max(1, im.width), ch / max(1, im.height), 1.5)
+        self._render_preview()
+
+    def _adjust_zoom(self, factor):
+        if not self.pages_pil:
+            return
+        self.scale = max(0.15, min(4.0, self.scale * factor))
+        self._render_preview()
+
+    def prev_page(self):
+        if self.pages_pil and self.current_page > 0:
+            self.current_page -= 1
+            self._render_preview()
+
+    def next_page(self):
+        if self.pages_pil and self.current_page < len(self.pages_pil) - 1:
+            self.current_page += 1
+            self._render_preview()
+
+    def _current_page_masks(self):
+        return self.masks_by_page.setdefault(self.current_page, [])
+
+    def _snapshot_undo(self):
+        import copy
+        self.undo_stack.append(copy.deepcopy(self.masks_by_page))
+        if len(self.undo_stack) > 40:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def undo_mask(self):
+        if not self.undo_stack:
+            return
+        import copy
+        self.redo_stack.append(copy.deepcopy(self.masks_by_page))
+        self.masks_by_page = self.undo_stack.pop()
+        self._render_preview()
+
+    def redo_mask(self):
+        if not self.redo_stack:
+            return
+        import copy
+        self.undo_stack.append(copy.deepcopy(self.masks_by_page))
+        self.masks_by_page = self.redo_stack.pop()
+        self._render_preview()
+
+    def delete_selected_mask(self):
+        sel = self.mask_listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        masks = self._current_page_masks()
+        if 0 <= idx < len(masks):
+            self._snapshot_undo()
+            masks.pop(idx)
+            self._render_preview()
+
+    def clear_current_page_masks(self):
+        if self._current_page_masks():
+            self._snapshot_undo()
+            self.masks_by_page[self.current_page] = []
+            self._render_preview()
+
+    def clear_all_masks(self):
+        if any(self.masks_by_page.values()):
+            self._snapshot_undo()
+            self.masks_by_page = {}
+            self._render_preview()
+
+    @staticmethod
+    def _hex_to_rgba(hex_str, alpha=255):
+        h = str(hex_str or "#000000").lstrip("#")
+        if len(h) != 6:
+            return (0, 0, 0, alpha)
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha)
+
+    @classmethod
+    def render_masked_image(cls, base_img, mask_list, invert=False):
+        """
+        Applies all mask items in `mask_list` cleanly onto a copy of `base_img` (PIL RGBA).
+        Supports: Black Solid, White Solid, Custom Color, Blur, Pixelate, Crosshatch (XXXX),
+        Transparent Cutout, and Invert Mask mode.
+        """
+        from PIL import ImageDraw, ImageFilter, ImageChops
+
+        w, h = base_img.size
+        src = base_img.convert("RGBA")
+        if not mask_list:
+            return src
+
+        def _build_shape_mask(item):
+            m = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(m)
+            shape = item.get("shape", "rect")
+            pts = item.get("coords_norm", [])
+            if not pts:
+                return m
+            px_pts = [(p[0] * w, p[1] * h) for p in pts]
+            if shape == "brush":
+                bw = max(4, int(item.get("strength", 18) * max(w, h) / 900.0))
+                if len(px_pts) == 1:
+                    x, y = px_pts[0]
+                    d.ellipse([x - bw / 2, y - bw / 2, x + bw / 2, y + bw / 2], fill=255)
+                else:
+                    d.line(px_pts, fill=255, width=bw, joint="curve")
+                    for x, y in px_pts:
+                        d.ellipse([x - bw / 2, y - bw / 2, x + bw / 2, y + bw / 2], fill=255)
+            else:
+                x0, y0 = min(p[0] for p in px_pts), min(p[1] for p in px_pts)
+                x1, y1 = max(p[0] for p in px_pts), max(p[1] for p in px_pts)
+                if shape == "oval":
+                    d.ellipse([x0, y0, x1, y1], fill=255)
+                elif shape == "roundrect":
+                    rad = max(4, int(min(x1 - x0, y1 - y0) * 0.22))
+                    if hasattr(d, "rounded_rectangle"):
+                        d.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=255)
+                    else:
+                        d.rectangle([x0, y0, x1, y1], fill=255)
+                else:
+                    d.rectangle([x0, y0, x1, y1], fill=255)
+            return m
+
+        # If Invert Mode is enabled: combine all shapes into keep-mask, hide/cutout everything outside!
+        if invert:
+            keep = Image.new("L", (w, h), 0)
+            for item in mask_list:
+                keep = ImageChops.lighter(keep, _build_shape_mask(item))
+            first = mask_list[0]
+            mode = first.get("mode", "Black Solid")
+            alpha = max(0, min(255, round(first.get("opacity", 100) * 2.55)))
+            outside_mask = ImageChops.invert(keep)
+            if alpha < 255:
+                outside_mask = outside_mask.point(lambda p: int(p * alpha / 255))
+            if mode == "Transparent Cutout":
+                out = src.copy()
+                new_alpha = ImageChops.multiply(out.split()[3], keep)
+                out.putalpha(new_alpha)
+                return out
+            elif mode == "Blur":
+                bg = src.filter(ImageFilter.GaussianBlur(radius=max(4, int(first.get("strength", 18)))))
+                return Image.composite(bg, src, outside_mask)
+            elif mode == "Pixelate":
+                blk = max(6, int(first.get("strength", 18)))
+                small = src.resize((max(1, w // blk), max(1, h // blk)), Image.Resampling.BILINEAR)
+                bg = small.resize((w, h), Image.Resampling.NEAREST)
+                return Image.composite(bg, src, outside_mask)
+            else:
+                col = (255, 255, 255, 255) if mode == "White Solid" else (
+                    cls._hex_to_rgba(first.get("color", "#000000"), 255) if mode == "Custom Color" else (0, 0, 0, 255)
+                )
+                bg = Image.new("RGBA", (w, h), col)
+                return Image.composite(bg, src, outside_mask)
+
+        result = src.copy()
+        for item in mask_list:
+            m = _build_shape_mask(item)
+            alpha = max(0, min(255, round(item.get("opacity", 100) * 2.55)))
+            if alpha < 255:
+                m = m.point(lambda p: int(p * alpha / 255))
+            mode = item.get("mode", "Black Solid")
+            strength = max(4, int(item.get("strength", 18)))
+
+            if mode == "Black Solid":
+                fill_img = Image.new("RGBA", (w, h), (0, 0, 0, 255))
+                result = Image.composite(fill_img, result, m)
+            elif mode == "White Solid":
+                fill_img = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+                result = Image.composite(fill_img, result, m)
+            elif mode == "Custom Color":
+                fill_img = Image.new("RGBA", (w, h), cls._hex_to_rgba(item.get("color", "#000000"), 255))
+                result = Image.composite(fill_img, result, m)
+            elif mode == "Blur":
+                blurred = result.filter(ImageFilter.GaussianBlur(radius=strength))
+                result = Image.composite(blurred, result, m)
+            elif mode == "Pixelate":
+                blk = max(6, strength)
+                small = result.resize((max(1, w // blk), max(1, h // blk)), Image.Resampling.BILINEAR)
+                pix = small.resize((w, h), Image.Resampling.NEAREST)
+                result = Image.composite(pix, result, m)
+            elif mode == "Crosshatch (XXXX)":
+                hatch = Image.new("RGBA", (w, h), (241, 245, 249, 255))
+                hd = ImageDraw.Draw(hatch)
+                step = max(10, strength)
+                for offset in range(-h, w + h, step):
+                    hd.line([(offset, 0), (offset + h, h)], fill=(15, 23, 42, 255), width=2)
+                    hd.line([(offset, h), (offset + h, 0)], fill=(15, 23, 42, 255), width=2)
+                result = Image.composite(hatch, result, m)
+            elif mode == "Transparent Cutout":
+                inv_m = ImageChops.invert(m)
+                new_alpha = ImageChops.multiply(result.split()[3], inv_m)
+                result.putalpha(new_alpha)
+
+        return result
+
+    @classmethod
+    def render_binary_mask(cls, base_img, mask_list, invert=False):
+        """Builds a pure Black & White binary mask PIL ('L') image."""
+        from PIL import ImageDraw, ImageChops
+        w, h = base_img.size
+        combined = Image.new("L", (w, h), 0)
+        d = ImageDraw.Draw(combined)
+        for item in mask_list:
+            shape = item.get("shape", "rect")
+            pts = item.get("coords_norm", [])
+            if not pts:
+                continue
+            px_pts = [(p[0] * w, p[1] * h) for p in pts]
+            if shape == "brush":
+                bw = max(4, int(item.get("strength", 18) * max(w, h) / 900.0))
+                if len(px_pts) == 1:
+                    x, y = px_pts[0]
+                    d.ellipse([x - bw / 2, y - bw / 2, x + bw / 2, y + bw / 2], fill=255)
+                else:
+                    d.line(px_pts, fill=255, width=bw, joint="curve")
+                    for x, y in px_pts:
+                        d.ellipse([x - bw / 2, y - bw / 2, x + bw / 2, y + bw / 2], fill=255)
+            else:
+                x0, y0 = min(p[0] for p in px_pts), min(p[1] for p in px_pts)
+                x1, y1 = max(p[0] for p in px_pts), max(p[1] for p in px_pts)
+                if shape == "oval":
+                    d.ellipse([x0, y0, x1, y1], fill=255)
+                elif shape == "roundrect":
+                    rad = max(4, int(min(x1 - x0, y1 - y0) * 0.22))
+                    if hasattr(d, "rounded_rectangle"):
+                        d.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=255)
+                    else:
+                        d.rectangle([x0, y0, x1, y1], fill=255)
+                else:
+                    d.rectangle([x0, y0, x1, y1], fill=255)
+        if invert:
+            combined = ImageChops.invert(combined)
+        return combined
+
+    def _render_preview(self):
+        self.canvas.delete("all")
+        self.mask_listbox.delete(0, tk.END)
+        if not self.pages_pil:
+            self.lbl_page.config(text="Page: 0 / 0")
+            return
+
+        total = len(self.pages_pil)
+        self.lbl_page.config(text=f"Page: {self.current_page + 1} / {total}")
+
+        base = self.pages_pil[self.current_page]
+        masks = self._current_page_masks()
+        for idx, m in enumerate(masks, 1):
+            self.mask_listbox.insert(tk.END, f"#{idx}  [{m.get('shape','rect')}]  {m.get('mode','Black Solid')} ({m.get('opacity',100)}%)")
+
+        composited = self.render_masked_image(base, masks, invert=self.invert_var.get())
+
+        # Composite onto subtle checkerboard when pixels are transparent so Cutout is clearly visible!
+        if composited.mode == "RGBA":
+            disp_w = max(1, int(composited.width * self.scale))
+            disp_h = max(1, int(composited.height * self.scale))
+            resized = composited.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+            bg_chk = Image.new("RGBA", (disp_w, disp_h), (240, 240, 240, 255))
+            from PIL import ImageDraw
+            cd = ImageDraw.Draw(bg_chk)
+            sq = 12
+            for cy in range(0, disp_h, sq):
+                for cx in range(0, disp_w, sq):
+                    if ((cx // sq) + (cy // sq)) % 2 == 1:
+                        cd.rectangle([cx, cy, cx + sq, cy + sq], fill=(210, 210, 210, 255))
+            final_disp = Image.alpha_composite(bg_chk, resized)
+        else:
+            disp_w = max(1, int(composited.width * self.scale))
+            disp_h = max(1, int(composited.height * self.scale))
+            final_disp = composited.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+
+        self.tk_preview = ImageTk.PhotoImage(final_disp)
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_preview)
+        self.canvas.config(scrollregion=(0, 0, disp_w, disp_h))
+
+    def _on_mouse_down(self, event):
+        if not self.pages_pil:
+            return
+        cx = self.canvas.canvasx(event.x)
+        cy = self.canvas.canvasy(event.y)
+        self.drag_active = True
+        self.drag_start_canvas = (cx, cy)
+        self.current_points_canvas = [(cx, cy)]
+
+    def _on_mouse_drag(self, event):
+        if not self.drag_active or not self.pages_pil:
+            return
+        cx = self.canvas.canvasx(event.x)
+        cy = self.canvas.canvasy(event.y)
+        if self.rubber_id:
+            self.canvas.delete(self.rubber_id)
+            self.rubber_id = None
+        sh = self.shape_var.get()
+        if sh == "brush":
+            self.current_points_canvas.append((cx, cy))
+            flat = [v for pt in self.current_points_canvas for v in pt]
+            if len(flat) >= 4:
+                self.rubber_id = self.canvas.create_line(*flat, fill="#EF4444", width=3, smooth=True)
+        else:
+            x0, y0 = self.drag_start_canvas
+            if sh == "oval":
+                self.rubber_id = self.canvas.create_oval(x0, y0, cx, cy, outline="#EF4444", width=2, dash=(4, 2))
+            else:
+                self.rubber_id = self.canvas.create_rectangle(x0, y0, cx, cy, outline="#EF4444", width=2, dash=(4, 2))
+
+    def _on_mouse_up(self, event):
+        if not self.drag_active or not self.pages_pil:
+            return
+        self.drag_active = False
+        if self.rubber_id:
+            self.canvas.delete(self.rubber_id)
+            self.rubber_id = None
+
+        cx = self.canvas.canvasx(event.x)
+        cy = self.canvas.canvasy(event.y)
+        base = self.pages_pil[self.current_page]
+        disp_w = max(1.0, base.width * self.scale)
+        disp_h = max(1.0, base.height * self.scale)
+
+        sh = self.shape_var.get()
+        if sh == "brush":
+            self.current_points_canvas.append((cx, cy))
+            norm_pts = [(max(0.0, min(1.0, x / disp_w)), max(0.0, min(1.0, y / disp_h))) for x, y in self.current_points_canvas]
+        else:
+            x0, y0 = self.drag_start_canvas
+            if abs(cx - x0) < 4 and abs(cy - y0) < 4:
+                return
+            norm_pts = [
+                (max(0.0, min(1.0, x0 / disp_w)), max(0.0, min(1.0, y0 / disp_h))),
+                (max(0.0, min(1.0, cx / disp_w)), max(0.0, min(1.0, cy / disp_h))),
+            ]
+
+        self._snapshot_undo()
+        self._current_page_masks().append({
+            "shape": sh,
+            "mode": self.mode_var.get(),
+            "color": self.mask_color_hex,
+            "strength": int(self.strength_var.get()),
+            "opacity": int(self.opacity_var.get()),
+            "coords_norm": norm_pts,
+        })
+        self._render_preview()
+
+    def _ocr_words_for_image(self, pil_img):
+        """Returns list of (text, (x0, y0, x1, y1)) pixel bboxes using RapidOCR or Tesseract if available."""
+        boxes = []
+        if RAPID_OCR_AVAILABLE:
+            try:
+                import numpy as np
+                ocr = RapidOCR()
+                res, _ = ocr(np.array(pil_img.convert("RGB")))
+                if res:
+                    for item in res:
+                        pts, txt, _conf = item
+                        xs = [p[0] for p in pts]
+                        ys = [p[1] for p in pts]
+                        boxes.append((str(txt), (min(xs), min(ys), max(xs), max(ys))))
+                return boxes
+            except Exception as e:
+                logger.debug(f"MaskMaker RapidOCR note: {e}")
+        if PYTESSERACT_AVAILABLE:
+            try:
+                data = pytesseract.image_to_data(pil_img.convert("RGB"), output_type=pytesseract.Output.DICT)
+                n = len(data.get("text", []))
+                for i in range(n):
+                    t = str(data["text"][i]).strip()
+                    if t:
+                        x, y, bw, bh = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+                        boxes.append((t, (x, y, x + bw, y + bh)))
+                return boxes
+            except Exception as e:
+                logger.debug(f"MaskMaker Tesseract note: {e}")
+        return boxes
+
+    def _add_norm_rect(self, page_idx, nx0, ny0, nx1, ny1):
+        self.masks_by_page.setdefault(page_idx, []).append({
+            "shape": "rect",
+            "mode": self.mode_var.get(),
+            "color": self.mask_color_hex,
+            "strength": int(self.strength_var.get()),
+            "opacity": int(self.opacity_var.get()),
+            "coords_norm": [(max(0.0, nx0), max(0.0, ny0)), (min(1.0, nx1), min(1.0, ny1))],
+        })
+
+    def auto_mask_keyword(self):
+        kw = self.search_keyword_var.get().strip()
+        if not self.pages_pil or not kw:
+            messagebox.showwarning("Notice", "Please open a file and enter text to search & mask.")
+            return
+        self._snapshot_undo()
+        hits = 0
+        for p_idx, im in enumerate(self.pages_pil):
+            if self._fitz_doc is not None and p_idx < len(self._fitz_doc):
+                pg = self._fitz_doc[p_idx]
+                pw, ph = max(1.0, pg.rect.width), max(1.0, pg.rect.height)
+                rects = pg.search_for(kw)
+                for r in rects:
+                    self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, r.x1 / pw, r.y1 / ph)
+                    hits += 1
+            else:
+                for txt, (x0, y0, x1, y1) in self._ocr_words_for_image(im):
+                    if kw.lower() in txt.lower():
+                        self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, x1 / im.width, y1 / im.height)
+                        hits += 1
+        self._render_preview()
+        if hits:
+            messagebox.showinfo("Auto-Mask Complete", f"Added {hits} mask box(es) matching '{kw}'.")
+        else:
+            messagebox.showinfo("No Matches", f"No text matches found for '{kw}'. You can draw masks manually on the canvas.")
+
+    def auto_mask_pattern(self, kind):
+        if not self.pages_pil:
+            messagebox.showwarning("Notice", "Please open a file first.")
+            return
+        import re
+        self._snapshot_undo()
+        hits = 0
+        aadhaar_re = re.compile(r'\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b')
+        pan_re = re.compile(r'\b[A-Z]{5}\d{4}[A-Z]\b')
+        phone_re = re.compile(r'\b(?:\+91[\s-]?)?[6-9]\d{9}\b')
+
+        for p_idx, im in enumerate(self.pages_pil):
+            if self._fitz_doc is not None and p_idx < len(self._fitz_doc):
+                pg = self._fitz_doc[p_idx]
+                pw, ph = max(1.0, pg.rect.width), max(1.0, pg.rect.height)
+                page_txt = pg.get_text("text") or ""
+                if kind == "aadhaar":
+                    for m in aadhaar_re.finditer(page_txt):
+                        full = m.group(0)
+                        for r in pg.search_for(full):
+                            # Mask first ~68% (8 digits) keeping last 4 digits visible
+                            mask_x1 = r.x0 + (r.x1 - r.x0) * 0.68
+                            self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, mask_x1 / pw, r.y1 / ph)
+                            hits += 1
+                else:
+                    for pat in (pan_re, phone_re):
+                        for m in pat.finditer(page_txt):
+                            for r in pg.search_for(m.group(0)):
+                                self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, r.x1 / pw, r.y1 / ph)
+                                hits += 1
+            else:
+                for txt, (x0, y0, x1, y1) in self._ocr_words_for_image(im):
+                    if kind == "aadhaar" and aadhaar_re.search(txt):
+                        mask_x1 = x0 + (x1 - x0) * 0.68
+                        self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, mask_x1 / im.width, y1 / im.height)
+                        hits += 1
+                    elif kind != "aadhaar" and (pan_re.search(txt) or phone_re.search(txt)):
+                        self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, x1 / im.width, y1 / im.height)
+                        hits += 1
+        self._render_preview()
+        messagebox.showinfo("Smart Mask", f"Detected & masked {hits} sensitive item(s)." if hits else "No automatic pattern detected (draw manually on preview).")
+
+    @classmethod
+    def export_masked_pages(cls, pages_pil, masks_by_page, out_path, out_ext, invert=False):
+        """
+        Exports all masked pages to the requested format:
+        - Images (.png, .jpg, .jpeg, .webp, .bmp, .gif, .tiff)
+        - Documents (.pdf, .docx)
+        - Binary B&W mask (_mask.png)
+        Returns list of saved file paths.
+        """
+        ext = out_ext.lower()
+        base_no_ext, _ = os.path.splitext(out_path)
+        saved_files = []
+
+        if ext == "binary_mask":
+            for i, im in enumerate(pages_pil):
+                bm = cls.render_binary_mask(im, masks_by_page.get(i, []), invert=invert)
+                target = out_path if len(pages_pil) == 1 else f"{base_no_ext}_page_{i+1}.png"
+                if not target.lower().endswith(".png"):
+                    target += ".png"
+                bm.save(target, format="PNG")
+                saved_files.append(target)
+            return saved_files
+
+        rendered = [
+            cls.render_masked_image(im, masks_by_page.get(i, []), invert=invert)
+            for i, im in enumerate(pages_pil)
+        ]
+
+        if ext == ".pdf":
+            pdf_out = fitz.open()
+            for im in rendered:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="PNG")
+                img_doc = fitz.open(stream=buf.getvalue(), filetype="png")
+                pdf_bytes = img_doc.convert_to_pdf()
+                img_doc.close()
+                pdoc = fitz.open(stream=pdf_bytes, filetype="pdf")
+                pdf_out.insert_pdf(pdoc)
+                pdoc.close()
+            pdf_out.save(out_path, garbage=3, deflate=True)
+            pdf_out.close()
+            saved_files.append(out_path)
+        elif ext in (".docx", ".doc"):
+            try:
+                import docx
+                from docx.shared import Inches
+            except ImportError:
+                raise ValueError("python-docx is required to export directly to .docx (choose .png/.jpg/.pdf or install python-docx).")
+            d = docx.Document()
+            for im in rendered:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="PNG")
+                buf.seek(0)
+                d.add_picture(buf, width=Inches(6.5))
+            d.save(out_path)
+            saved_files.append(out_path)
+        elif ext in (".tiff", ".tif"):
+            rgb_list = [im.convert("RGB") for im in rendered]
+            rgb_list[0].save(out_path, save_all=True, append_images=rgb_list[1:], compression="tiff_deflate")
+            saved_files.append(out_path)
+        elif ext == ".gif":
+            p_list = [im.convert("RGBA") for im in rendered]
+            p_list[0].save(out_path, save_all=True, append_images=p_list[1:], loop=0)
+            saved_files.append(out_path)
+        else:
+            pil_fmt_map = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP", ".bmp": "BMP"}
+            pil_fmt = pil_fmt_map.get(ext, "PNG")
+            for i, im in enumerate(rendered):
+                target = out_path if len(rendered) == 1 else f"{base_no_ext}_page_{i+1}{ext}"
+                if pil_fmt in ("JPEG", "BMP"):
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    bg.paste(im, mask=im.split()[3] if im.mode == "RGBA" else None)
+                    bg.save(target, format=pil_fmt, quality=95)
+                else:
+                    im.save(target, format=pil_fmt)
+                saved_files.append(target)
+        return saved_files
+
+    def save_masked_output(self):
+        if not self.pages_pil:
+            messagebox.showerror("Error", "Please open a file first.")
+            return
+
+        choice = self.export_format_var.get()
+        ext_map = {
+            "Same as Input Format": self.input_ext if self.input_ext not in ('.txt', '.rtf', '.doc', '') else ".png",
+            "PNG Image (.png)": ".png",
+            "JPEG Image (.jpg)": ".jpg",
+            "WEBP Image (.webp)": ".webp",
+            "TIFF Multi-Page (.tiff)": ".tiff",
+            "BMP Image (.bmp)": ".bmp",
+            "PDF Document (.pdf)": ".pdf",
+            "Word Document (.docx)": ".docx",
+            "Binary B&W Mask Only (_mask.png)": "binary_mask",
+        }
+        target_ext = ext_map.get(choice, ".png")
+        file_ext_for_dlg = ".png" if target_ext == "binary_mask" else target_ext
+        base_name = os.path.splitext(os.path.basename(self.file_path or "masked_output"))[0]
+        def_name = f"{base_name}_mask.png" if target_ext == "binary_mask" else f"{base_name}_masked{file_ext_for_dlg}"
+
+        out_p = filedialog.asksaveasfilename(
+            title="Save Masked File",
+            initialfile=def_name,
+            defaultextension=file_ext_for_dlg,
+            filetypes=[(f"{file_ext_for_dlg.upper()} File", f"*{file_ext_for_dlg}"), ("All Files", "*.*")]
+        )
+        if not out_p:
+            return
+
+        try:
+            saved = self.export_masked_pages(
+                self.pages_pil, self.masks_by_page, out_p, target_ext, invert=self.invert_var.get()
+            )
+            self.lbl_status.config(text=f"✓ Saved masked output ({len(saved)} file(s))", fg="#047857")
+            messagebox.showinfo("Masked File Saved", "Saved successfully:\n" + "\n".join(saved[:6]))
+        except Exception as e:
+            logger.error(f"MaskMaker save error: {e}")
+            messagebox.showerror("Save Error", f"Failed to save masked file:\n{e}")
+
+
 # ==========================================
 
 # 6. MAIN APPLICATION GUI (VisualPdfSignerApp)
@@ -13200,6 +14133,11 @@ class VisualPdfSignerApp:
         self._build_tab_tools(self.tab_tools)
 
 
+
+        # 5.5. 🎭 Mask Maker Tab (All Formats: Images, Word, Text, PDF)
+        self.tab_mask = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_mask, text=" 🎭 Mask Maker ")
+        self._build_tab_mask(self.tab_mask)
 
         # 6. 🔓 Remove Sign Tab (Pro Only - Strip Signatures from PDF)
 
@@ -15099,6 +16037,15 @@ class VisualPdfSignerApp:
 
     # =========================================================================
 
+
+    # =========================================================================
+    # TAB: 🎭 MASK MAKER (ALL FORMATS)
+    # =========================================================================
+    def _build_tab_mask(self, parent):
+        self.mask_maker_frame = MaskMakerFrame(parent, main_app=self)
+        self.mask_maker_frame.pack(fill=tk.BOTH, expand=True)
+
+
     # TAB: 🔓 REMOVE SIGN (Pro Only - Strip Signatures from PDF)
 
     # =========================================================================
@@ -16665,6 +17612,7 @@ def main():
                 item('📑 Merge PDF Documents', _nav('tab_merge')),
                 item('🔍 Verify Signatures', _nav('tab_verify')),
                 item('🛠️ PDF Tools Suite', _nav('tab_tools')),
+                item('🎭 Mask Maker (All Formats)', _nav('tab_mask')),
                 item('✏️ OCR && Edit PDF (TrueEdit)', _nav('tab_ocr_edit')),
                 pystray.Menu.SEPARATOR,
                 item(lambda itm: "🌐 Stop Local API Server" if local_api_server.is_running else "🌐 Start Local API Server", _toggle_server),
