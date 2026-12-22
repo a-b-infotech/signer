@@ -6,7 +6,16 @@ echo "=== Installing A B INFOTECH SIGNER OFFLINE (macOS) ==="
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="/Applications/Abinfo_Signer_Offline.app"
 APP_MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
+APP_RES_DIR="$APP_BUNDLE/Contents/Resources"
 APP_DRV_DIR="$APP_MACOS_DIR/drivers/macos"
+
+TARGET_USER="${SUDO_USER:-$USER}"
+TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo staff)"
+TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || id -u)"
+TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+if [ -z "$TARGET_HOME" ]; then
+  TARGET_HOME="$HOME"
+fi
 
 # 1. Install Root Certificate to System Keychain
 if [ -f "$SCRIPT_DIR/ab_infotech_ca_cert.cer" ]; then
@@ -17,11 +26,13 @@ fi
 # 2. Copy App to /Applications
 if [ -d "$SCRIPT_DIR/Abinfo_Signer_Offline.app" ]; then
   echo "Installing to /Applications..."
-  sudo pkill -f "Abinfo_Signer_Offline" 2>/dev/null || true
+  sudo pkill -x "Abinfo_Signer_Offline" 2>/dev/null || true
+  sleep 0.4
   sudo rm -rf "$APP_BUNDLE"
   sudo cp -R "$SCRIPT_DIR/Abinfo_Signer_Offline.app" /Applications/
-  [ -f "$SCRIPT_DIR/version.json" ] && sudo cp -f "$SCRIPT_DIR/version.json" "$APP_MACOS_DIR/" || true
-  [ -f "$SCRIPT_DIR/icon.png" ] && sudo cp -f "$SCRIPT_DIR/icon.png" "$APP_MACOS_DIR/" || true
+  sudo mkdir -p "$APP_RES_DIR"
+  [ -f "$SCRIPT_DIR/version.json" ] && sudo cp -f "$SCRIPT_DIR/version.json" "$APP_RES_DIR/" || true
+  [ -f "$SCRIPT_DIR/icon.png" ] && sudo cp -f "$SCRIPT_DIR/icon.png" "$APP_RES_DIR/" || true
 fi
 
 # 3. Install real macOS .dylib and OpenSC drivers only (no .dll, no Linux .so, no stub overwrite)
@@ -55,10 +66,16 @@ if [ -d "$APP_BUNDLE" ]; then
   sudo codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
 fi
 
-# 4. Configure LaunchAgent so macOS automatically starts in menu bar tray (--background) on login
-LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
+# 4. Fix ownership if an earlier sudo run touched ~/.abinfotech_signer, and configure LaunchAgent
+if [ -d "$TARGET_HOME/.abinfotech_signer" ]; then
+  sudo chown -R "${TARGET_USER}:${TARGET_GROUP}" "$TARGET_HOME/.abinfotech_signer" 2>/dev/null || true
+  chmod -R u+rwX "$TARGET_HOME/.abinfotech_signer" 2>/dev/null || true
+fi
+
+LAUNCH_AGENTS="$TARGET_HOME/Library/LaunchAgents"
 PLIST_PATH="$LAUNCH_AGENTS/in.abinfotech.signer.plist"
 mkdir -p "$LAUNCH_AGENTS"
+chown "${TARGET_USER}:${TARGET_GROUP}" "$LAUNCH_AGENTS" 2>/dev/null || true
 osascript -e 'tell application "System Events" to delete login item "Abinfo_Signer_Offline"' 2>/dev/null || true
 
 cat <<EOF > "$PLIST_PATH"
@@ -82,14 +99,25 @@ cat <<EOF > "$PLIST_PATH"
 </dict>
 </plist>
 EOF
+chown "${TARGET_USER}:${TARGET_GROUP}" "$PLIST_PATH" 2>/dev/null || true
+chmod 644 "$PLIST_PATH"
 
-launchctl unload "$PLIST_PATH" 2>/dev/null || true
-launchctl load -w "$PLIST_PATH" 2>/dev/null || true
-
-# 5. Verify smoke test
-if "$APP_MACOS_DIR/Abinfo_Signer_Offline" --smoke-test 2>/dev/null; then
-  echo "✓ Self-test passed (App & Local API Server OK)"
+if [ "$EUID" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
+  su - "$TARGET_USER" -c "launchctl bootout 'gui/${TARGET_UID}' '$PLIST_PATH' 2>/dev/null || launchctl unload '$PLIST_PATH' 2>/dev/null || true"
+  su - "$TARGET_USER" -c "launchctl bootstrap 'gui/${TARGET_UID}' '$PLIST_PATH' 2>/dev/null || launchctl load -w '$PLIST_PATH' 2>/dev/null || true"
+else
+  launchctl bootout "gui/${TARGET_UID}" "$PLIST_PATH" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
+  launchctl bootstrap "gui/${TARGET_UID}" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH" 2>/dev/null || true
 fi
+
+# 5. Verify smoke test with isolated temp HOME (never touch user ~/.abinfotech_signer as root)
+SMOKE_HOME="$(mktemp -d)"
+if HOME="$SMOKE_HOME" "$APP_MACOS_DIR/Abinfo_Signer_Offline" --smoke-test; then
+  echo "✓ Self-test passed (App & Local API Server OK)"
+else
+  echo "⚠ Warning: Self-test failed. Run '$APP_MACOS_DIR/Abinfo_Signer_Offline --smoke-test' to inspect errors."
+fi
+rm -rf "$SMOKE_HOME"
 
 echo "✓ A B INFOTECH SIGNER OFFLINE (macOS) installed successfully!"
 echo "You can open it from /Applications or Launchpad."

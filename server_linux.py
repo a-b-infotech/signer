@@ -140,9 +140,10 @@ try:
     import pystray
     from pystray import MenuItem as item
 
-except ImportError:
+except Exception:
 
     pystray = None
+    item = None
 
 
 
@@ -888,7 +889,24 @@ except ImportError:
 
 USER_HOME = os.path.expanduser('~')
 
-APP_DIR = os.path.join(USER_HOME, '.abinfotech_signer')
+def _resolve_writable_app_dir():
+    candidates = [
+        os.path.join(USER_HOME, '.abinfotech_signer'),
+        os.path.join(tempfile.gettempdir(), f"abinfo_signer_{os.getuid() if hasattr(os, 'getuid') else 'user'}"),
+    ]
+    for cand in candidates:
+        try:
+            os.makedirs(cand, exist_ok=True)
+            probe_file = os.path.join(cand, '.write_probe')
+            with open(probe_file, 'w', encoding='utf-8') as pf:
+                pf.write('ok')
+            os.remove(probe_file)
+            return cand
+        except Exception:
+            continue
+    return tempfile.gettempdir()
+
+APP_DIR = _resolve_writable_app_dir()
 
 BUNDLE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -920,7 +938,10 @@ TRAY_ACTIVE = False
 
 
 if not os.path.exists(APP_DIR):
-    os.makedirs(APP_DIR, exist_ok=True)
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+    except Exception:
+        pass
 
 LOG_FILE = os.path.join(APP_DIR, 'signer_app.log')
 
@@ -4489,11 +4510,13 @@ class LocalApiServerManager:
 
                 import socket
 
+                probe_host = "127.0.0.1" if self.host in ("0.0.0.0", "", "::") else self.host
+
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
                 sock.settimeout(0.6)
 
-                res = sock.connect_ex((self.host, self.port))
+                res = sock.connect_ex((probe_host, self.port))
 
                 sock.close()
 
@@ -5361,7 +5384,19 @@ def api_show_window():
 
         return jsonify({"status": "error", "message": str(e)}), 500
 
-    return jsonify({"status": "not_ready"}), 200
+    return jsonify({"status": "headless", "message": "Running in headless background mode without GUI."}), 200
+
+
+@app.route('/api/shutdown_headless', methods=['GET', 'POST'])
+def api_shutdown_headless():
+    global gui_root
+    if gui_root is not None:
+        return jsonify({"status": "ignored", "message": "GUI is already active."}), 200
+    try:
+        threading.Timer(0.15, lambda: local_api_server.stop()).start()
+        return jsonify({"status": "stopping"}), 200
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 
@@ -12302,13 +12337,23 @@ class VisualPdfSignerApp:
 
 
 
+        self._pending_activation = False
+
         # Verify license - Server DO NOT open anything without active license key!
 
         if not LicenseManager.is_activated() or LicenseManager.check_expiration_local() in ["expired", "inactive"]:
 
             self.root.withdraw()
 
-            self._show_activation_screen()
+            is_bg_launch = any(arg.lower() in ['--background', '--tray', '--minimized', '--autostart', '-b'] for arg in sys.argv[1:])
+
+            if is_bg_launch:
+
+                self._pending_activation = True
+
+            else:
+
+                self._show_activation_screen()
 
         else:
 
@@ -12438,6 +12483,19 @@ class VisualPdfSignerApp:
 
     def show_window(self):
         try:
+            if getattr(self, '_pending_activation', False):
+                if not LicenseManager.is_activated() or LicenseManager.check_expiration_local() in ["expired", "inactive"]:
+                    self._pending_activation = False
+                    self._show_activation_screen()
+                    return
+                self._pending_activation = False
+                if not hasattr(self, 'notebook'):
+                    self._init_app_interface()
+            if hasattr(self, 'act_win') and self.act_win is not None and self.act_win.winfo_exists():
+                self.act_win.deiconify()
+                self.act_win.lift()
+                self.act_win.focus_force()
+                return
             self.root.deiconify()
             self._maximize_window(self.root)
             self.root.lift()
@@ -12478,9 +12536,20 @@ class VisualPdfSignerApp:
 
         
 
-        # Terminate application if activation window is closed without entering active license key
+        # Keep background tray/server running if tray is active; otherwise terminate cleanly
+        def _on_act_close():
+            if TRAY_ACTIVE:
+                self._pending_activation = True
+                try:
+                    self.act_win.destroy()
+                except Exception:
+                    pass
+                self.act_win = None
+            else:
+                self.root.destroy()
+                os._exit(0)
 
-        self.act_win.protocol("WM_DELETE_WINDOW", lambda: (self.root.destroy(), os._exit(0)))
+        self.act_win.protocol("WM_DELETE_WINDOW", _on_act_close)
 
 
 
@@ -16107,31 +16176,91 @@ def _run_smoke_test():
 
 _app_instance_lock_fp = None
 
-def check_single_instance():
+def _ensure_pystray_loaded():
+    global pystray, item
+    if pystray is not None:
+        return pystray, item
+    try:
+        import pystray as _ps
+        from pystray import MenuItem as _it
+        pystray = _ps
+        item = _it
+    except Exception as pe:
+        logger.debug(f"pystray unavailable in current session: {pe}")
+        pystray = None
+        item = None
+    return pystray, item
+
+
+def check_single_instance(is_bg=False):
     """Checks if another instance is already running on Linux using local API + flock."""
     global _app_instance_lock_fp
-    try:
-        req = urllib.request.Request("http://127.0.0.1:5000/api/show_window", method='GET')
-        with urllib.request.urlopen(req, timeout=1.2) as resp:
-            if resp.status == 200:
-                logger.info("Existing instance detected via local API. Window brought to front.")
-                return True
-    except Exception:
-        pass
+    import errno as _errno
+
+    if is_bg:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:5000/api/health", timeout=1.2) as resp:
+                if resp.status == 200:
+                    logger.info("Existing Linux instance already healthy. Skipping duplicate background start.")
+                    return True
+        except Exception:
+            pass
+    else:
+        try:
+            req = urllib.request.Request("http://127.0.0.1:5000/api/show_window", method='GET')
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    body = json.loads(resp.read().decode('utf-8', errors='ignore') or '{}')
+                    if body.get("status") == "success":
+                        logger.info("Existing instance detected via local API. Window brought to front.")
+                        return True
+                    if body.get("status") == "headless":
+                        logger.info("Headless background server detected; requesting handoff to GUI instance...")
+                        try:
+                            urllib.request.urlopen("http://127.0.0.1:5000/api/shutdown_headless", timeout=1.5).read(64)
+                            for _ in range(15):
+                                time.sleep(0.2)
+                                try:
+                                    urllib.request.urlopen("http://127.0.0.1:5000/api/health", timeout=0.4)
+                                except Exception:
+                                    break
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
     if fcntl:
-        try:
-            lock_path = os.path.join(APP_DIR, "app_instance.lock")
-            fp = open(lock_path, "w")
-            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fp.write(str(os.getpid()))
-            fp.flush()
-            _app_instance_lock_fp = fp
-        except (BlockingIOError, OSError):
-            logger.info("Another Linux instance holds lock. Exiting duplicate.")
-            return True
-        except Exception as e:
-            logger.debug(f"flock check error: {e}")
+        lock_candidates = [
+            os.path.join(APP_DIR, "app_instance.lock"),
+            os.path.join(tempfile.gettempdir(), f"abinfo_signer_{os.getuid() if hasattr(os, 'getuid') else 'user'}.lock"),
+        ]
+        for lock_path in lock_candidates:
+            try:
+                fp = open(lock_path, "a+")
+            except Exception as open_err:
+                logger.debug(f"Cannot open lock path {lock_path}: {open_err}")
+                continue
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fp.seek(0)
+                fp.truncate()
+                fp.write(str(os.getpid()))
+                fp.flush()
+                _app_instance_lock_fp = fp
+                return False
+            except BlockingIOError:
+                fp.close()
+                logger.info("Another Linux instance holds lock. Exiting duplicate.")
+                return True
+            except OSError as lock_err:
+                fp.close()
+                if getattr(lock_err, "errno", None) in (_errno.EAGAIN, _errno.EACCES, _errno.EWOULDBLOCK):
+                    logger.info("Another Linux instance holds lock. Exiting duplicate.")
+                    return True
+                logger.debug(f"flock error on {lock_path}: {lock_err}")
+            except Exception as e:
+                fp.close()
+                logger.debug(f"flock check error on {lock_path}: {e}")
 
     return False
 
@@ -16142,157 +16271,167 @@ def main():
     if any(arg.lower() == '--smoke-test' for arg in sys.argv[1:]):
         _run_smoke_test()
 
-    is_bg = any(arg.lower() in ['--background', '--tray', '--minimized', '--autostart', '-b'] for arg in sys.argv[1:])
+    try:
+        is_bg = any(arg.lower() in ['--background', '--tray', '--minimized', '--autostart', '-b'] for arg in sys.argv[1:])
 
-    if check_single_instance():
-        sys.exit(0)
+        if check_single_instance(is_bg=is_bg):
+            sys.exit(0)
 
-    # Start Local API Server early so web integrations work even if desktop GUI/tray is still initializing
-    local_api_server.start()
+        # Start Local API Server early so web integrations work even if desktop GUI/tray is still initializing
+        srv_ok, srv_msg = local_api_server.start()
+        if not srv_ok:
+            logger.warning(f"Initial Local API Server start attempt: {srv_msg}")
+            for _ in range(5):
+                time.sleep(0.4)
+                srv_ok, srv_msg = local_api_server.start()
+                if srv_ok:
+                    break
+        if not srv_ok:
+            logger.error(f"Local API Server could not start on port 5000: {srv_msg}")
 
-    # Wait briefly for DISPLAY if launched very early by desktop session autostart
-    gui_root = None
-    max_attempts = 6 if is_bg else 1
-    for attempt in range(max_attempts):
-        try:
-            gui_root = tk.Tk()
-            break
-        except Exception as tk_err:
-            logger.warning(f"Tk display init attempt {attempt + 1}/{max_attempts}: {tk_err}")
-            if attempt + 1 < max_attempts:
-                time.sleep(1.5)
-    if gui_root is None:
-        logger.warning("Running headless Local API Server only (no X11/Wayland display available).")
-        while local_api_server.is_running:
-            time.sleep(2)
-        return
+        # Wait briefly for DISPLAY if launched very early by desktop session autostart
+        gui_root = None
+        max_attempts = 6 if is_bg else 1
+        for attempt in range(max_attempts):
+            try:
+                gui_root = tk.Tk()
+                break
+            except Exception as tk_err:
+                logger.warning(f"Tk display init attempt {attempt + 1}/{max_attempts}: {tk_err}")
+                if attempt + 1 < max_attempts:
+                    time.sleep(1.5)
+        if gui_root is None:
+            logger.warning("Running headless Local API Server only (no X11/Wayland display available).")
+            while local_api_server.is_running:
+                time.sleep(2)
+            return
 
-    if is_bg:
-        try:
-            gui_root.withdraw()
-        except Exception:
-            pass
+        if is_bg:
+            try:
+                gui_root.withdraw()
+            except Exception:
+                pass
 
-    gui_app = VisualPdfSignerApp(gui_root)
+        gui_app = VisualPdfSignerApp(gui_root)
 
-    if not gui_app.server_autostart_var.get():
-        local_api_server.stop()
+        if not gui_app.server_autostart_var.get():
+            local_api_server.stop()
 
-    if gui_app.auto_check_updates_var.get():
-        gui_root.after(4000, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=True))
+        if gui_app.auto_check_updates_var.get():
+            gui_root.after(4000, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=True))
 
-    # Linux System Tray Integration (with safe fallback if session lacks XEmbed/AppIndicator)
-    if pystray:
-        try:
-            tray_img_path = _find_resource_file("app_icon.png", "icon.png", "image_546aa0.png")
-            tray_img = None
-            if tray_img_path:
-                try:
-                    tray_img = Image.open(tray_img_path)
-                    if tray_img.mode != 'RGBA':
-                        tray_img = tray_img.convert('RGBA')
-                except Exception:
-                    tray_img = None
-            if tray_img is None:
-                tray_img = Image.new("RGBA", (64, 64), (30, 58, 138, 255))
+        # Linux System Tray Integration (with safe fallback if session lacks XEmbed/AppIndicator)
+        _ps, _item = _ensure_pystray_loaded()
+        if _ps:
+            try:
+                tray_img_path = _find_resource_file("app_icon.png", "icon.png", "image_546aa0.png")
+                tray_img = None
+                if tray_img_path:
+                    try:
+                        tray_img = Image.open(tray_img_path)
+                        if tray_img.mode != 'RGBA':
+                            tray_img = tray_img.convert('RGBA')
+                    except Exception:
+                        tray_img = None
+                if tray_img is None:
+                    tray_img = Image.new("RGBA", (64, 64), (30, 58, 138, 255))
 
-            def _open_app(icon=None, itm=None):
-                gui_root.after(0, gui_app.show_window)
+                def _open_app(icon=None, itm=None):
+                    gui_root.after(0, gui_app.show_window)
 
-            def _nav(tab_attr):
-                def _handler(icon=None, itm=None):
-                    def _inner():
-                        gui_app.show_window()
+                def _nav(tab_attr):
+                    def _handler(icon=None, itm=None):
+                        def _inner():
+                            gui_app.show_window()
+                            try:
+                                if hasattr(gui_app, tab_attr):
+                                    gui_app.notebook.select(getattr(gui_app, tab_attr))
+                            except Exception:
+                                pass
+                        gui_root.after(0, _inner)
+                    return _handler
+
+                def _open_settings(icon=None, itm=None):
+                    gui_root.after(0, lambda: (gui_app.show_window(), gui_app.open_settings_dialog()))
+
+                def _open_shortcuts(icon=None, itm=None):
+                    gui_root.after(0, lambda: (gui_app.show_window(), gui_app.show_driver_shortcuts_dialog()))
+
+                def _open_wa(icon=None, itm=None):
+                    gui_root.after(0, gui_app.open_whatsapp)
+
+                def _open_buy(icon=None, itm=None):
+                    gui_root.after(0, gui_app.open_buy_dsc)
+
+                def _exit_app(icon=None, itm=None):
+                    if icon:
                         try:
-                            if hasattr(gui_app, tab_attr):
-                                gui_app.notebook.select(getattr(gui_app, tab_attr))
+                            icon.stop()
                         except Exception:
                             pass
-                    gui_root.after(0, _inner)
-                return _handler
-
-            def _open_settings(icon=None, itm=None):
-                gui_root.after(0, lambda: (gui_app.show_window(), gui_app.open_settings_dialog()))
-
-            def _open_shortcuts(icon=None, itm=None):
-                gui_root.after(0, lambda: (gui_app.show_window(), gui_app.show_driver_shortcuts_dialog()))
-
-            def _open_wa(icon=None, itm=None):
-                gui_root.after(0, gui_app.open_whatsapp)
-
-            def _open_buy(icon=None, itm=None):
-                gui_root.after(0, gui_app.open_buy_dsc)
-
-            def _exit_app(icon=None, itm=None):
-                if icon:
                     try:
-                        icon.stop()
+                        local_api_server.stop()
                     except Exception:
                         pass
-                try:
-                    local_api_server.stop()
-                except Exception:
-                    pass
-                gui_root.after(0, lambda: (gui_root.destroy(), os._exit(0)))
+                    gui_root.after(0, lambda: (gui_root.destroy(), os._exit(0)))
 
-            def _toggle_server(icon=None, itm=None):
-                if local_api_server.is_running:
-                    local_api_server.stop()
-                else:
-                    local_api_server.start()
+                def _toggle_server(icon=None, itm=None):
+                    if local_api_server.is_running:
+                        local_api_server.stop()
+                    else:
+                        local_api_server.start()
 
-            def _check_upd(icon=None, itm=None):
-                gui_root.after(0, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=False))
+                def _check_upd(icon=None, itm=None):
+                    gui_root.after(0, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=False))
 
-            menu_items = [
-                item('🚀 Open A B INFOTECH Suite', _open_app, default=True),
-                pystray.Menu.SEPARATOR,
-                item('✍️ Sign PDF Document', _nav('tab_sign')),
-                item('🗜️ Compress PDF Document', _nav('tab_compress')),
-                item('📑 Merge PDF Documents', _nav('tab_merge')),
-                item('🔍 Verify Signatures', _nav('tab_verify')),
-                item('🛠️ PDF Tools Suite', _nav('tab_tools')),
-                item('🎭 Mask Maker (All Formats)', _nav('tab_mask')),
-                item('✏️ OCR && Edit PDF (TrueEdit)', _nav('tab_ocr_edit')),
-                pystray.Menu.SEPARATOR,
-                item(lambda itm: "🌐 Stop Local API Server" if local_api_server.is_running else "🌐 Start Local API Server", _toggle_server),
-                item('🔄 Check for Software Updates...', _check_upd),
-                pystray.Menu.SEPARATOR,
-                item('⚙️ Settings && License...', _open_settings),
-                item('🔑 Token Driver Shortcuts...', _open_shortcuts),
-                item('💬 WhatsApp Support (+91 7016797720)', _open_wa),
-                item('🛒 Buy DSC / License Online...', _open_buy),
-                pystray.Menu.SEPARATOR,
-                item('❌ Exit Application', _exit_app)
-            ]
+                menu_items = [
+                    _item('🚀 Open A B INFOTECH Suite', _open_app, default=True),
+                    _ps.Menu.SEPARATOR,
+                    _item('✍️ Sign PDF Document', _nav('tab_sign')),
+                    _item('🗜️ Compress PDF Document', _nav('tab_compress')),
+                    _item('📑 Merge PDF Documents', _nav('tab_merge')),
+                    _item('🔍 Verify Signatures', _nav('tab_verify')),
+                    _item('🛠️ PDF Tools Suite', _nav('tab_tools')),
+                    _item('🎭 Mask Maker (All Formats)', _nav('tab_mask')),
+                    _item('✏️ OCR && Edit PDF (TrueEdit)', _nav('tab_ocr_edit')),
+                    _ps.Menu.SEPARATOR,
+                    _item(lambda itm: "🌐 Stop Local API Server" if local_api_server.is_running else "🌐 Start Local API Server", _toggle_server),
+                    _item('🔄 Check for Software Updates...', _check_upd),
+                    _ps.Menu.SEPARATOR,
+                    _item('⚙️ Settings && License...', _open_settings),
+                    _item('🔑 Token Driver Shortcuts...', _open_shortcuts),
+                    _item('💬 WhatsApp Support (+91 7016797720)', _open_wa),
+                    _item('🛒 Buy DSC / License Online...', _open_buy),
+                    _ps.Menu.SEPARATOR,
+                    _item('❌ Exit Application', _exit_app)
+                ]
 
-            tray_icon = pystray.Icon(
-                "abinfo_signer",
-                tray_img,
-                "A B INFOTECH - PDF Sign & All-in-One Power Suite",
-                pystray.Menu(*menu_items)
-            )
-            TRAY_ACTIVE = True
+                tray_icon = _ps.Icon(
+                    "abinfo_signer",
+                    tray_img,
+                    "A B INFOTECH - PDF Sign & All-in-One Power Suite",
+                    _ps.Menu(*menu_items)
+                )
+                has_menu = getattr(_ps.Icon, "HAS_MENU", True)
+                TRAY_ACTIVE = bool(has_menu)
 
-            def _run_linux_tray():
-                global TRAY_ACTIVE
-                try:
-                    tray_icon.run()
-                except Exception as te:
-                    TRAY_ACTIVE = False
-                    logger.warning(f"Linux system tray failed at runtime: {te}")
-                    if is_bg:
-                        gui_root.after(0, gui_app.show_window)
+                def _run_linux_tray():
+                    global TRAY_ACTIVE
+                    try:
+                        tray_icon.run()
+                    except Exception as te:
+                        TRAY_ACTIVE = False
+                        logger.warning(f"Linux system tray failed at runtime: {te}")
 
-            threading.Thread(target=_run_linux_tray, daemon=True).start()
-        except Exception as e:
-            TRAY_ACTIVE = False
-            logger.warning(f"Linux system tray unavailable: {e}")
+                threading.Thread(target=_run_linux_tray, daemon=True).start()
+            except Exception as e:
+                TRAY_ACTIVE = False
+                logger.warning(f"Linux system tray unavailable: {e}")
 
-    if is_bg and not TRAY_ACTIVE:
-        gui_root.after(200, gui_app.show_window)
-
-    gui_root.mainloop()
+        gui_root.mainloop()
+    except Exception as fatal_err:
+        logger.critical(f"Fatal Linux application error: {fatal_err}\n{traceback.format_exc()}")
+        raise
 
 
 if __name__ == '__main__':
