@@ -811,64 +811,73 @@ try:
 
         return None, None, None, None
 
-    def _safe_pkcs11_lib(driver_path):
-        if not driver_path or not os.path.isfile(driver_path):
+    def _safe_pkcs11_lib(driver_path, force_reinit=False):
+        if not driver_path or driver_path in ("__AUTO__", "__CUSTOM__") or not os.path.isfile(driver_path):
             raise FileNotFoundError(f"PKCS#11 driver library not found: {driver_path}")
         if os.path.getsize(driver_path) < 8192:
             raise ValueError(
                 f"Driver '{os.path.basename(driver_path)}' is a placeholder stub. "
                 "Please install the official Linux .so driver for your USB token (or install 'opensc' / select a real .so file in Settings -> Token Drivers)."
             )
-        return pkcs11.lib(driver_path)
+        lib = pkcs11.lib(driver_path)
+        if force_reinit and hasattr(lib, 'reinitialize'):
+            try:
+                lib.reinitialize()
+            except Exception:
+                pass
+        return lib
 
     def _open_token_session_for_cert(driver_path, pin, cert_alias=None):
         """
         Searches across ALL slots where a token is present, opens with PIN,
         and returns (session, cert_obj, cert_parsed, cert_id, cert_lbl).
-        If the token is split across virtual/reader slots (as on mToken / CryptoID),
-        it tests all slots until the certificate and session are established.
+        Automatically scans installed PKCS#11 drivers if the preferred driver
+        is __AUTO__, missing, a stub, or has no present token slots.
         """
-        lib = _safe_pkcs11_lib(driver_path)
-        slots = []
-        try:
-            slots = list(lib.get_slots(token_present=True))
-        except Exception as e:
-            print(f"[PKCS11] Error querying slots: {e}")
+        cand_drivers = get_all_candidate_driver_paths(preferred_path=driver_path)
+        if not cand_drivers:
+            raise FileNotFoundError(
+                "No valid Linux PKCS#11 driver (.so) found on this system. "
+                "Install OpenSC (sudo apt install opensc pcscd libccid) or add your vendor .so driver in Settings -> Token Drivers."
+            )
 
-        if not slots:
-            raise ValueError("Hardware token not detected. Ensure USB is inserted.")
-
-        for slot in slots:
+        last_err = None
+        any_slot_found = False
+        for d_path in cand_drivers:
             try:
-                tok = slot.get_token()
-                s = tok.open(user_pin=pin)
-                obj, c, cid, clbl = _find_token_cert(s, cert_alias=cert_alias)
-                if c is not None:
-                    return s, obj, c, cid, clbl
-                else:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-            except Exception:
+                lib = _safe_pkcs11_lib(d_path, force_reinit=True)
+                slots = list(lib.get_slots(token_present=True))
+            except Exception as e:
+                last_err = e
                 continue
 
-        # If we couldn't match cert_alias directly, try grabbing any valid user/signing cert on available slots
-        for slot in slots:
-            try:
-                tok = slot.get_token()
-                s = tok.open(user_pin=pin)
-                obj, c, cid, clbl = _find_token_cert(s, cert_alias=None)
-                if c is not None:
-                    return s, obj, c, cid, clbl
-                else:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-            except Exception:
+            if not slots:
                 continue
+            any_slot_found = True
 
+            for match_alias in (cert_alias, None) if cert_alias else (None,):
+                for slot in slots:
+                    try:
+                        tok = slot.get_token()
+                        s = tok.open(user_pin=pin)
+                        obj, c, cid, clbl = _find_token_cert(s, cert_alias=match_alias)
+                        if c is not None:
+                            return s, obj, c, cid, clbl
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                    except Exception as slot_err:
+                        last_err = slot_err
+                        continue
+
+        if not any_slot_found:
+            raise ValueError(
+                f"Hardware token not detected on any installed PKCS#11 driver ({len(cand_drivers)} driver(s) scanned). "
+                "Ensure USB token is firmly plugged in and pcscd service is running."
+            )
+        if last_err:
+            raise ValueError(f"Certificate not found in token (check PIN/cert): {last_err}")
         raise ValueError("Certificate not found in token. Please check your token and PIN.")
 
 except ImportError:
@@ -1815,18 +1824,23 @@ def _pick_best_pkcs11_dll(candidates):
 
 
 def _linux_driver_candidates(*filenames):
+    import glob as _glob
     cands = []
-    # Check real system-installed drivers FIRST so system OpenSC / vendor drivers take precedence
     search_dirs = [
         "/usr/lib/x86_64-linux-gnu/pkcs11",
         "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu/pkcs11",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib/arm-linux-gnueabihf/pkcs11",
+        "/usr/lib/i386-linux-gnu/pkcs11",
         "/usr/lib64/pkcs11",
         "/usr/lib64",
         "/usr/lib/pkcs11",
         "/usr/lib",
+        "/usr/local/lib/pkcs11",
         "/usr/local/lib",
-        os.path.join(INSTALL_DIR, "drivers", "linux"),
         "/opt/abinfo-signer/drivers/linux",
+        os.path.join(INSTALL_DIR, "drivers", "linux"),
         os.path.join(BUNDLE_DIR, "drivers", "linux"),
         os.path.join(APP_DIR, "drivers", "linux"),
     ]
@@ -1835,7 +1849,188 @@ def _linux_driver_candidates(*filenames):
             continue
         for fn in filenames:
             cands.append(os.path.join(d, fn))
+    for pat in (
+        "/opt/**/lib*pkcs11*.so*",
+        "/opt/**/libcastle*.so*",
+        "/opt/**/libhyp*.so*",
+        "/opt/**/libeps*.so*",
+        "/opt/**/libWatchdata*.so*",
+        "/opt/**/libcryptoid*.so*",
+        "/usr/lib*/pkcs11/*.so*",
+        "/usr/lib*/*castle*.so*",
+        "/usr/lib*/*hyp2003*.so*",
+        "/usr/lib*/*eps2003*.so*",
+        "/usr/lib*/*opensc-pkcs11*.so*",
+        "/usr/lib*/*p11-kit-proxy*.so*",
+    ):
+        for hit in sorted(_glob.glob(pat, recursive=True)):
+            if hit not in cands:
+                cands.append(hit)
     return cands
+
+
+def get_all_candidate_driver_paths(preferred_path=None):
+    """Returns deduplicated ordered list of real (>= 8 KB) Linux PKCS#11 .so libraries."""
+    ordered = []
+    seen_real = set()
+
+    def _add(p):
+        if not p or p in ("__AUTO__", "__CUSTOM__"):
+            return
+        if _is_real_linux_so(p):
+            try:
+                rp = os.path.realpath(p)
+            except Exception:
+                rp = p
+            if rp not in seen_real:
+                seen_real.add(rp)
+                ordered.append(p)
+
+    _add(preferred_path)
+    for _, p in load_custom_drivers().items():
+        _add(p)
+
+    vendor_and_std = [
+        "/opt/CryptoID/x64/lib/libcryptoid_pkcs11.so",
+        "/opt/CryptoID/lib/libcryptoid_pkcs11.so",
+        "/usr/lib/WatchData/ProxKey/lib/libWatchdataPKCS11.so",
+        "/usr/lib/WatchData/lib/libWatchdataPKCS11.so",
+    ] + _linux_driver_candidates(
+        "libhyp2003.so", "HYP2003.so", "libcastle.so", "libcastle.so.1.0.0",
+        "libeps2003csp11.so", "libeps3ng.so", "libWatchdataPKCS11.so", "libwdpkcs.so",
+        "libcryptoid_pkcs11.so", "libinnait_pkcs11.so",
+        "opensc-pkcs11.so", "onepin-opensc-pkcs11.so", "p11-kit-proxy.so"
+    )
+    proxy_later = []
+    for p in vendor_and_std:
+        if "p11-kit-proxy" in os.path.basename(p).lower():
+            proxy_later.append(p)
+        else:
+            _add(p)
+    for p in proxy_later:
+        _add(p)
+    return ordered
+
+
+def _scan_token_certificates(driver_hint=None, pin=None, force_reinit=True):
+    """
+    Scans preferred driver first, then automatically falls back across all real installed
+    Linux PKCS#11 drivers until USB token certificate(s) are discovered.
+    Returns (certs_list, active_driver_path, scanned_drivers_count, errors_list).
+    """
+    pref = driver_hint
+    if pref in ("__AUTO__", "__CUSTOM__", ""):
+        pref = None
+    cand_drivers = get_all_candidate_driver_paths(preferred_path=pref)
+    certs_found = []
+    active_driver = ""
+    errors = []
+
+    for d_path in cand_drivers:
+        try:
+            lib = _safe_pkcs11_lib(d_path, force_reinit=force_reinit)
+            slots = list(lib.get_slots(token_present=True))
+        except Exception as de:
+            errors.append(f"{os.path.basename(d_path)}: {de}")
+            continue
+
+        if not slots:
+            continue
+
+        driver_certs = []
+        for slot in slots:
+            try:
+                token = slot.get_token()
+            except Exception:
+                continue
+
+            for attempt_pin in ([None, pin] if pin else [None]):
+                try:
+                    sess = token.open(user_pin=attempt_pin) if attempt_pin else token.open()
+                except Exception as oe:
+                    errors.append(f"{os.path.basename(d_path)} ({getattr(token, 'label', 'slot')}): {oe}")
+                    continue
+
+                found_in_sess = []
+                try:
+                    for obj in sess.get_objects({pkcs11.Attribute.CLASS: pkcs11.ObjectClass.CERTIFICATE}):
+                        try:
+                            val = obj[pkcs11.Attribute.VALUE]
+                            if not val:
+                                continue
+                            c = x509.load_der_x509_certificate(val)
+                        except Exception:
+                            continue
+
+                        is_ca = False
+                        try:
+                            is_ca = c.extensions.get_extension_for_oid(x509.ExtensionOID.BASIC_CONSTRAINTS).value.ca
+                        except Exception:
+                            pass
+                        if is_ca or c.subject == c.issuer:
+                            continue
+
+                        cn = "Unknown"
+                        for attr in c.subject:
+                            if attr.oid == x509.NameOID.COMMON_NAME:
+                                cn = attr.value
+                                break
+
+                        email, addr = extract_cert_email_and_address(c)
+                        is_signing = False
+                        is_enc = False
+                        try:
+                            ku = c.extensions.get_extension_for_oid(x509.ExtensionOID.KEY_USAGE).value
+                            is_signing = bool(ku.digital_signature or ku.content_commitment)
+                            is_enc = bool(ku.key_encipherment or ku.data_encipherment or ku.key_agreement)
+                        except Exception:
+                            is_signing = True
+
+                        cid = None
+                        try:
+                            cid = obj[pkcs11.Attribute.ID]
+                        except Exception:
+                            pass
+                        if not cid:
+                            cid = str(c.serial_number).encode('utf-8')
+
+                        lbl = ""
+                        try:
+                            lbl = obj[pkcs11.Attribute.LABEL] or ""
+                        except Exception:
+                            pass
+
+                        found_in_sess.append({
+                            'alias': str(c.serial_number),
+                            'subject': c.subject.rfc4514_string(),
+                            'cn': cn,
+                            'source': getattr(token, 'label', 'USB Token') or 'USB Token',
+                            'email': email,
+                            'address': addr,
+                            'cert_obj': c,
+                            'cert_id': cid,
+                            'cert_label': lbl,
+                            'is_signing': is_signing,
+                            'is_enc': is_enc,
+                            'driver_path': d_path,
+                        })
+                finally:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+
+                if found_in_sess:
+                    driver_certs.extend(found_in_sess)
+                    break
+
+        if driver_certs:
+            certs_found = driver_certs
+            active_driver = d_path
+            break
+
+    certs_found.sort(key=lambda x: 0 if x.get('is_signing') else 1)
+    return certs_found, active_driver, len(cand_drivers), errors
 
 
 def find_epass_driver_path():
@@ -1888,11 +2083,12 @@ def save_custom_driver(name, path):
 
 def get_platform_drivers():
     drivers = {}
+    drivers["🔄 Auto-Detect Connected Token (All Drivers)"] = "__AUTO__"
     epass = find_epass_driver_path() or "/usr/lib/libcastle.so"
     proxkey = find_proxkey_driver_path() or "/usr/lib/libWatchdataPKCS11.so"
     mtoken = find_mtoken_driver_path() or "/usr/lib/libcryptoid_pkcs11.so"
     innait = find_innait_driver_path() or "/usr/lib/libinnait_pkcs11.so"
-    opensc = _pick_best_pkcs11_dll(_linux_driver_candidates("opensc-pkcs11.so")) or "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so"
+    opensc = _pick_best_pkcs11_dll(_linux_driver_candidates("opensc-pkcs11.so", "onepin-opensc-pkcs11.so")) or "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so"
 
     drivers["ePass2003 / HyperPKI (HYP2003) Token"] = epass
     drivers["ePass2003 / HyperPKI Token"] = epass
@@ -1915,30 +2111,48 @@ def get_platform_drivers():
     return drivers
 
 
+def get_driver_map():
+    return DRIVER_MAP if isinstance(globals().get('DRIVER_MAP'), dict) else get_platform_drivers()
+
+
 def resolve_driver_path(driver_name=""):
     d_map = get_driver_map()
+    val = ""
     if not driver_name:
-        return server_config.get('driver_path') or find_epass_driver_path() or ''
+        cand = server_config.get('driver_path')
+        val = cand if _is_real_linux_so(cand) else "__AUTO__"
+    elif driver_name in d_map:
+        val = d_map[driver_name]
+    else:
+        dl = driver_name.lower().strip()
+        if any(k in dl for k in ['auto', 'detect']):
+            val = "__AUTO__"
+        elif any(k in dl for k in ['hyp', 'epass', 'hyperpki', 'feitian', 'castle']):
+            val = find_epass_driver_path() or ""
+        elif any(k in dl for k in ['prox', 'watchdata', 'wdpkcs']):
+            val = find_proxkey_driver_path() or ""
+        elif any(k in dl for k in ['mtoken', 'crypto', 'longmai']):
+            val = find_mtoken_driver_path() or ""
+        elif any(k in dl for k in ['inna', 'precision']):
+            val = find_innait_driver_path() or ""
+        elif 'opensc' in dl:
+            val = _pick_best_pkcs11_dll(_linux_driver_candidates("opensc-pkcs11.so", "onepin-opensc-pkcs11.so"))
+        elif _is_real_linux_so(driver_name):
+            return driver_name
 
-    if driver_name in d_map and d_map[driver_name] and d_map[driver_name] != '__CUSTOM__':
-        return d_map[driver_name]
+    if val and val not in ("__AUTO__", "__CUSTOM__") and _is_real_linux_so(val):
+        return val
 
-    dl = driver_name.lower().strip()
-    if any(k in dl for k in ['hyp', 'epass', 'hyperpki', 'feitian', 'castle']):
-        return find_epass_driver_path() or d_map.get("ePass2003 / HyperPKI (HYP2003) Token", "") or d_map.get("ePass2003 / HyperPKI Token", "")
-    if any(k in dl for k in ['prox', 'watchdata', 'wdpkcs']):
-        return find_proxkey_driver_path() or d_map.get("ProxKey India", "")
-    if any(k in dl for k in ['mtoken', 'crypto', 'longmai']):
-        return find_mtoken_driver_path() or d_map.get("mToken / CryptoID", "")
-    if any(k in dl for k in ['inna', 'precision']):
-        return find_innait_driver_path() or d_map.get("InnaIT / Precision Biometric Token", "")
-    if 'opensc' in dl:
-        return d_map.get("Generic OpenSC", "") or d_map.get("OpenSC (Linux)", "")
+    for cand in get_all_candidate_driver_paths(preferred_path=val if _is_real_linux_so(val) else None):
+        try:
+            lib = _safe_pkcs11_lib(cand, force_reinit=True)
+            if list(lib.get_slots(token_present=True)):
+                return cand
+        except Exception:
+            continue
 
-    if os.path.exists(driver_name):
-        return driver_name
-
-    return server_config.get('driver_path') or find_epass_driver_path() or ''
+    all_cands = get_all_candidate_driver_paths()
+    return all_cands[0] if all_cands else (val if val not in ("__AUTO__", "__CUSTOM__") else "")
 
 
 
@@ -5132,82 +5346,29 @@ def health():
 def api_certs():
 
     req_driver = request.args.get('driver_name')
+    req_pin = (request.args.get('pin') or "").strip() or None
 
-    server_config['driver_path'] = resolve_driver_path(req_driver)
+    resolved_hint = resolve_driver_path(req_driver)
+    certs_found, active_driver, _, errors = _scan_token_certificates(
+        driver_hint=resolved_hint, pin=req_pin, force_reinit=True
+    )
+    if active_driver:
+        server_config['driver_path'] = active_driver
+    elif errors:
+        logger.debug(f"Token cert scan diagnostics: {errors}")
 
-    
-
-    certs = []
-
-    if server_config['driver_path'] and os.path.exists(server_config['driver_path']):
-
-        try:
-
-            lib = _safe_pkcs11_lib(server_config['driver_path'])
-
-            for slot in lib.get_slots(token_present=True):
-
-                try:
-
-                    token = slot.get_token()
-
-                    with token.open() as session:
-
-                        for obj in session.get_objects({pkcs11.Attribute.CLASS: pkcs11.ObjectClass.CERTIFICATE}):
-
-                            cert = x509.load_der_x509_certificate(obj[pkcs11.Attribute.VALUE])
-
-                            try:
-
-                                if cert.subject == cert.issuer: continue
-
-                            except Exception: pass
-
-
-
-                            try:
-
-                                key_usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
-
-                                if not (key_usage.digital_signature or key_usage.content_commitment): continue
-
-                            except Exception: pass
-
-                            
-
-                            cn = "Unknown"
-
-                            for attr in cert.subject:
-
-                                if attr.oid == x509.NameOID.COMMON_NAME:
-
-                                    cn = attr.value; break
-
-
-
-                            email, addr = extract_cert_email_and_address(cert)
-
-                            certs.append({
-
-                                'alias': str(cert.serial_number),
-
-                                'subject': cert.subject.rfc4514_string(),
-
-                                'cn': cn,
-
-                                'email': email,
-
-                                'address': addr,
-
-                                'source': f"USB Token ({token.label})"
-
-                            })
-
-                except Exception: continue
-
-        except Exception as e:
-
-            logger.error(f"Cert fetch error: {e}")
+    certs = [
+        {
+            'alias': c['alias'],
+            'subject': c['subject'],
+            'cn': c['cn'],
+            'email': c['email'],
+            'address': c['address'],
+            'source': f"USB Token ({c['source']})",
+            'driver_path': c.get('driver_path', active_driver),
+        }
+        for c in certs_found
+    ]
 
     return jsonify(certs)
 
@@ -12828,6 +12989,10 @@ class VisualPdfSignerApp:
             self.just_activated = False
         elif not is_bg:
             self._run_startup_sync()
+        try:
+            self.root.after(1000, lambda: self.load_token_certificates(silent=True))
+        except Exception:
+            pass
 
 
     def _build_ui(self):
@@ -13273,7 +13438,9 @@ class VisualPdfSignerApp:
 
         if DRIVER_MAP: self.token_driver_combo.current(0)
 
-        ttk.Button(d_row, text="Refresh", style="Tool3D.TButton", command=self.load_token_certificates).pack(side=tk.RIGHT)
+        self.token_driver_combo.bind("<<ComboboxSelected>>", self._on_driver_combo_selected)
+
+        ttk.Button(d_row, text="Refresh", style="Tool3D.TButton", command=lambda: self.load_token_certificates(silent=False)).pack(side=tk.RIGHT)
 
 
 
@@ -15179,162 +15346,67 @@ class VisualPdfSignerApp:
 
     # =========================================================================
 
-    def load_token_certificates(self):
+    def _on_driver_combo_selected(self, event=None):
+        sel_val = DRIVER_MAP.get(self.driver_var.get())
+        if sel_val == "__CUSTOM__":
+            self.open_settings_dialog(initial_tab="drivers")
+            return
+        self.load_token_certificates(silent=True)
 
-        driver = DRIVER_MAP.get(self.driver_var.get())
+    def load_token_certificates(self, silent=False):
 
-        if not driver or not os.path.exists(driver):
-
-            messagebox.showerror("Driver Missing", f"Token driver not found at:\n{driver}\n\nPlease verify driver installation.")
-
+        sel_key = self.driver_var.get()
+        driver = DRIVER_MAP.get(sel_key)
+        if driver == "__CUSTOM__":
+            if not silent:
+                self.open_settings_dialog(initial_tab="drivers")
             return
 
-
-
+        pin_val = self.pin_var.get().strip() or None
         try:
-
             self.loaded_certs = []
-
-            lib = _safe_pkcs11_lib(driver)
-
-            for slot in lib.get_slots(token_present=True):
-
-                try:
-
-                    token = slot.get_token()
-
-                    with token.open() as session:
-                        for obj in session.get_objects({pkcs11.Attribute.CLASS: pkcs11.ObjectClass.CERTIFICATE}):
-                            try:
-                                val = obj[pkcs11.Attribute.VALUE]
-                                if not val: continue
-                                c = x509.load_der_x509_certificate(val)
-                            except Exception:
-                                continue
-
-                            # Filter CA / Root / Intermediate CA certificates
-
-                            is_ca = False
-
-                            try:
-
-                                is_ca = c.extensions.get_extension_for_oid(x509.ExtensionOID.BASIC_CONSTRAINTS).value.ca
-
-                            except Exception:
-
-                                pass
-
-                            if is_ca or c.subject == c.issuer:
-
-                                continue
-
-
-
-                            cn = "Unknown"
-
-                            for attr in c.subject:
-
-                                if attr.oid == x509.NameOID.COMMON_NAME:
-
-                                    cn = attr.value; break
-
-
-
-                            email, addr = extract_cert_email_and_address(c)
-
-
-
-                            is_signing = False
-
-                            is_enc = False
-
-                            try:
-
-                                ku = c.extensions.get_extension_for_oid(x509.ExtensionOID.KEY_USAGE).value
-
-                                is_signing = bool(ku.digital_signature or ku.content_commitment)
-
-                                is_enc = bool(ku.key_encipherment or ku.data_encipherment or ku.key_agreement)
-
-                            except Exception:
-
-                                is_signing = True
-
-
-
-                            cid = None
-                            try: cid = obj[pkcs11.Attribute.ID]
-                            except Exception: pass
-                            if not cid:
-                                cid = str(c.serial_number).encode('utf-8')
-
-                            lbl = ""
-                            try: lbl = obj[pkcs11.Attribute.LABEL] or ""
-                            except Exception: pass
-
-
-
-                            self.loaded_certs.append({
-
-                                'alias': str(c.serial_number),
-
-                                'cn': cn,
-
-                                'source': token.label,
-
-                                'email': email,
-
-                                'address': addr,
-
-                                'cert_obj': c,
-
-                                'cert_id': cid,
-
-                                'cert_label': lbl,
-
-                                'is_signing': is_signing,
-
-                                'is_enc': is_enc
-
-                            })
-
-                except Exception:
-
-                    continue
-
-
-
-            # Sort digital signing certificates first
-
-            self.loaded_certs.sort(key=lambda x: 0 if x.get('is_signing') else 1)
-
-
+            certs_found, active_driver, scanned_cnt, errors = _scan_token_certificates(
+                driver_hint=driver, pin=pin_val, force_reinit=True
+            )
+            self.loaded_certs = certs_found
+            self._detected_driver_path = active_driver or None
+            if active_driver:
+                server_config['driver_path'] = active_driver
 
             def format_cert_entry(c_item):
-
                 tag = "[Signing]" if c_item.get('is_signing') else ("[Encryption]" if c_item.get('is_enc') else "")
-
                 return f"{c_item['cn']} {tag} ({c_item['source']})".replace("  ", " ").strip()
-
-
 
             self.token_cert_combo['values'] = [format_cert_entry(c) for c in self.loaded_certs]
 
             if self.loaded_certs:
-
                 self.token_cert_combo.current(0)
-
                 self._on_token_cert_selected()
-
-                self.lbl_sign_status.config(text=f"Loaded {len(self.loaded_certs)} certificate(s) from hardware token.", fg="#047857")
-
+                drv_name = os.path.basename(active_driver) if active_driver else "Auto"
+                self.lbl_sign_status.config(
+                    text=f"✓ Loaded {len(self.loaded_certs)} certificate(s) via {drv_name}.",
+                    fg="#047857"
+                )
             else:
-
-                messagebox.showwarning("No Certificates", "No signing certificates found in token. Please check PIN.")
-
+                self.token_cert_combo.set("")
+                if not silent:
+                    diag_lines = []
+                    if scanned_cnt == 0:
+                        diag_lines.append("No real PKCS#11 drivers (.so) found on Linux.")
+                        diag_lines.append("Run: sudo apt install pcscd libccid opensc opensc-pkcs11")
+                    else:
+                        diag_lines.append(f"Scanned {scanned_cnt} PKCS#11 driver(s); no token certificate returned.")
+                        try:
+                            osc = subprocess.run("opensc-tool --list-readers 2>&1 || true", shell=True, capture_output=True, text=True, timeout=3)
+                            if osc.stdout.strip():
+                                diag_lines.append(f"PC/SC Readers:\n{osc.stdout.strip()[:400]}")
+                        except Exception:
+                            pass
+                        diag_lines.append("Tips:\n• Unplug & re-insert USB token, wait 2 sec, click Refresh.\n• If token requires PIN to read certs, enter PIN first.\n• For proprietary tokens (mToken/ProxKey/InnaIT), add vendor .so in Settings -> Token Drivers.")
+                    messagebox.showwarning("No Token Detected", "\n\n".join(diag_lines), parent=self.root)
         except Exception as e:
-
-            messagebox.showerror("Token Error", f"Could not read certificates: {e}")
+            if not silent:
+                messagebox.showerror("Token Error", f"Could not read certificates: {e}", parent=self.root)
 
 
 
@@ -15464,6 +15536,8 @@ class VisualPdfSignerApp:
 
             cert_alias = self.loaded_certs[idx]['alias']
 
+            self._active_sign_driver_path = self.loaded_certs[idx].get('driver_path') or getattr(self, '_detected_driver_path', None)
+
             pfx_path, pfx_pass = None, None
 
         else:
@@ -15552,7 +15626,7 @@ class VisualPdfSignerApp:
 
 
 
-            driver_path = DRIVER_MAP.get(self.driver_var.get())
+            driver_path = getattr(self, '_active_sign_driver_path', None) or getattr(self, '_detected_driver_path', None) or resolve_driver_path(self.driver_var.get())
 
             reason = self.sign_reason_var.get().strip()
 
@@ -15843,7 +15917,7 @@ class VisualPdfSignerApp:
 
             try:
 
-                driver_path = DRIVER_MAP.get(self.driver_var.get())
+                driver_path = getattr(self, '_active_sign_driver_path', None) or getattr(self, '_detected_driver_path', None) or resolve_driver_path(self.driver_var.get())
 
                 reason = self.sign_reason_var.get().strip()
 

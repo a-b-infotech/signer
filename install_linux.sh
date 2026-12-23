@@ -21,12 +21,13 @@ fi
 echo "Checking Smart Card (pcscd / libpcsclite / OpenSC) system packages..."
 if command -v apt-get >/dev/null 2>&1; then
   apt-get update -qq || true
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc libnss3-tools openssl libayatana-appindicator3-1 gir1.2-ayatanaappindicator3-0.1 2>/dev/null || \
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc opensc-pkcs11 p11-kit usbutils libnss3-tools openssl libayatana-appindicator3-1 gir1.2-ayatanaappindicator3-0.1 2>/dev/null || \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc opensc-pkcs11 usbutils openssl 2>/dev/null || \
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pcscd libpcsclite1 libccid opensc openssl 2>/dev/null || true
 elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y -q pcsc-lite pcsc-lite-libs pcsc-lite-ccid opensc openssl nss-tools 2>/dev/null || true
+  dnf install -y -q pcsc-lite pcsc-lite-libs pcsc-lite-ccid opensc usbutils openssl nss-tools 2>/dev/null || true
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm --needed pcsclite ccid opensc openssl nss 2>/dev/null || true
+  pacman -Sy --noconfirm --needed pcsclite ccid opensc usbutils openssl nss 2>/dev/null || true
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -34,6 +35,20 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl enable --now pcscd.service 2>/dev/null || systemctl restart pcscd 2>/dev/null || true
 elif command -v service >/dev/null 2>&1; then
   service pcscd start 2>/dev/null || true
+fi
+
+# Allow active desktop users non-root access to pcscd smart card readers/tokens
+if [ -d "/etc/polkit-1/rules.d" ]; then
+  cat <<'EOF' > /etc/polkit-1/rules.d/99-abinfo-pcscd.rules
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.debian.pcsc-lite.access_pcsc" ||
+         action.id == "org.debian.pcsc-lite.access_card") &&
+        (subject.local || subject.active || subject.isInGroup("plugdev") || subject.isInGroup("scard"))) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+  chmod 644 /etc/polkit-1/rules.d/99-abinfo-pcscd.rules 2>/dev/null || true
 fi
 
 # 1. Stop any running instance and install Application Binary & Assets

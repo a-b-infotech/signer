@@ -59,6 +59,17 @@ elif [ -d "$SCRIPT_DIR/drivers" ]; then
   copy_real_mac_drv "$SCRIPT_DIR/drivers"
 fi
 
+# Ensure OpenSC PKCS#11 library exists on macOS (supports ePass2003 & standard CCID tokens)
+if [ ! -f "/Library/OpenSC/lib/opensc-pkcs11.so" ] && \
+   [ ! -f "/opt/homebrew/lib/opensc-pkcs11.so" ] && \
+   [ ! -f "/usr/local/lib/opensc-pkcs11.so" ]; then
+  if [ "$EUID" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
+    su - "$TARGET_USER" -c "command -v brew >/dev/null 2>&1 && brew install opensc" 2>/dev/null || true
+  elif command -v brew >/dev/null 2>&1; then
+    brew install opensc 2>/dev/null || true
+  fi
+fi
+
 # Strip quarantine attributes & ad-hoc sign for Apple Silicon / Gatekeeper
 if [ -d "$APP_BUNDLE" ]; then
   sudo xattr -dr com.apple.quarantine "$APP_BUNDLE" 2>/dev/null || true
