@@ -127,20 +127,170 @@ jobs:
           chmod +x dist/Abinfo_Signer_Offline
           ./dist/Abinfo_Signer_Offline --smoke-test
           xvfb-run -a ./dist/Abinfo_Signer_Offline --smoke-test
-          cp install_linux.sh dist/install.sh && sed -i 's/\r$//' dist/install.sh && chmod +x dist/install.sh
-          cp ab_infotech_ca_cert.cer dist/
-          cp app_icon.png dist/icon.png
-          cp version.json dist/
-          mkdir -p dist/drivers/linux
-          cp drivers/linux/*.so dist/drivers/linux/ 2>/dev/null || true
-          cd dist && tar -czvf Abinfo_Signer_Linux_x64.tar.gz Abinfo_Signer_Offline install.sh ab_infotech_ca_cert.cer icon.png version.json drivers
+          PKG_VER="$(python3 -c "import json; print(json.load(open('version.json')).get('version', '2.2.0'))" 2>/dev/null || echo '2.2.0')"
+          STAGE="dist/deb_pkg"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/DEBIAN" \
+                   "$STAGE/opt/abinfo-signer/drivers/linux" \
+                   "$STAGE/usr/bin" \
+                   "$STAGE/usr/local/bin" \
+                   "$STAGE/usr/share/applications" \
+                   "$STAGE/etc/xdg/autostart" \
+                   "$STAGE/etc/polkit-1/rules.d"
+
+          cp dist/Abinfo_Signer_Offline "$STAGE/opt/abinfo-signer/Abinfo_Signer_Offline"
+          chmod 755 "$STAGE/opt/abinfo-signer/Abinfo_Signer_Offline"
+          cp ab_infotech_ca_cert.cer version.json "$STAGE/opt/abinfo-signer/" || true
+          cp app_icon.png "$STAGE/opt/abinfo-signer/icon.png"
+          for so_f in drivers/linux/*.so; do
+            [ -f "$so_f" ] || continue
+            [ "$(wc -c < "$so_f")" -ge 8192 ] && cp -f "$so_f" "$STAGE/opt/abinfo-signer/drivers/linux/" || true
+          done
+          chmod -R a+rX "$STAGE/opt/abinfo-signer"
+          ln -sf /opt/abinfo-signer/Abinfo_Signer_Offline "$STAGE/usr/bin/abinfo-signer"
+          ln -sf /opt/abinfo-signer/Abinfo_Signer_Offline "$STAGE/usr/local/bin/abinfo-signer"
+
+          cat <<'EOF' > "$STAGE/usr/share/applications/abinfo-signer.desktop"
+          [Desktop Entry]
+          Name=A B INFOTECH SIGNER OFFLINE
+          Comment=Offline PDF Digital Signer with USB Token & Certificate Support
+          Exec=/opt/abinfo-signer/Abinfo_Signer_Offline
+          Icon=/opt/abinfo-signer/icon.png
+          Terminal=false
+          Type=Application
+          Categories=Office;Utility;
+          StartupNotify=true
+          EOF
+          chmod 644 "$STAGE/usr/share/applications/abinfo-signer.desktop"
+
+          cat <<'EOF' > "$STAGE/etc/xdg/autostart/abinfo-signer.desktop"
+          [Desktop Entry]
+          Name=A B INFOTECH SIGNER OFFLINE
+          Comment=Background Local API & Tray Service
+          Exec=/opt/abinfo-signer/Abinfo_Signer_Offline --background
+          Icon=/opt/abinfo-signer/icon.png
+          Terminal=false
+          Type=Application
+          X-GNOME-Autostart-enabled=true
+          EOF
+          chmod 644 "$STAGE/etc/xdg/autostart/abinfo-signer.desktop"
+
+          cat <<'EOF' > "$STAGE/etc/polkit-1/rules.d/99-abinfo-pcscd.rules"
+          polkit.addRule(function(action, subject) {
+              if ((action.id == "org.debian.pcsc-lite.access_pcsc" ||
+                   action.id == "org.debian.pcsc-lite.access_card") &&
+                  (subject.local || subject.active || subject.isInGroup("plugdev") || subject.isInGroup("scard"))) {
+                  return polkit.Result.YES;
+              }
+          });
+          EOF
+          chmod 644 "$STAGE/etc/polkit-1/rules.d/99-abinfo-pcscd.rules"
+
+          cat <<EOF > "$STAGE/DEBIAN/control"
+          Package: abinfo-signer
+          Version: ${PKG_VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: A B INFOTECH <sales@a-b-infotech.in>
+          Homepage: https://a-b-infotech.github.io/signer/
+          Depends: pcscd, libpcsclite1, libccid, opensc, opensc-pkcs11 | opensc, p11-kit, openssl, libnss3-tools, usbutils
+          Recommends: libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1
+          Description: A B INFOTECH Signer Offline PDF & USB Token Suite
+           Offline digital PDF signing with USB hardware token (PKCS#11), PFX,
+           batch signing, mask maker, and local HTTP integration API.
+          EOF
+
+          cat <<'EOF' > "$STAGE/DEBIAN/postinst"
+          #!/bin/bash
+          set -e
+          APP_DIR="/opt/abinfo-signer"
+          rm -f /etc/ld.so.conf.d/abinfo-signer.conf 2>/dev/null || true
+          ldconfig 2>/dev/null || true
+
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl enable --now pcscd.socket 2>/dev/null || true
+            systemctl enable --now pcscd.service 2>/dev/null || systemctl restart pcscd 2>/dev/null || true
+          elif command -v service >/dev/null 2>&1; then
+            service pcscd start 2>/dev/null || true
+          fi
+
+          if [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
+            PEM_TMP="/tmp/ab_infotech_ca_cert.pem.crt"
+            if grep -q "BEGIN CERTIFICATE" "$APP_DIR/ab_infotech_ca_cert.cer" 2>/dev/null; then
+              cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+            elif command -v openssl >/dev/null 2>&1; then
+              openssl x509 -inform DER -in "$APP_DIR/ab_infotech_ca_cert.cer" -out "$PEM_TMP" 2>/dev/null || cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+            else
+              cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+            fi
+            if [ -d "/usr/local/share/ca-certificates" ]; then
+              cp -f "$PEM_TMP" /usr/local/share/ca-certificates/ab_infotech_ca_cert.crt 2>/dev/null || true
+              update-ca-certificates >/dev/null 2>&1 || true
+            fi
+            rm -f "$PEM_TMP"
+          fi
+
+          update-desktop-database /usr/share/applications 2>/dev/null || true
+
+          TARGET_USER="${SUDO_USER:-}"
+          if [ -z "$TARGET_USER" ] && command -v loginctl >/dev/null 2>&1; then
+            TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "root" && $3 != "" {print $3; exit}')"
+          fi
+          if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
+            TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
+            USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+            if [ -d "$USER_HOME/.abinfotech_signer" ]; then
+              chown -R "${TARGET_USER}:${TARGET_GROUP}" "$USER_HOME/.abinfotech_signer" 2>/dev/null || true
+              chmod -R u+rwX "$USER_HOME/.abinfotech_signer" 2>/dev/null || true
+            fi
+            if command -v certutil >/dev/null 2>&1 && [ -d "$USER_HOME/.pki/nssdb" ] && [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
+              su -s /bin/bash "$TARGET_USER" -c "certutil -d sql:$USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA' -i '$APP_DIR/ab_infotech_ca_cert.cer'" 2>/dev/null || true
+            fi
+            TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo 1000)"
+            USER_RUNTIME_DIR="/run/user/${TARGET_UID}"
+            DETECTED_DISPLAY=":0"
+            for env_f in /proc/[0-9]*/environ; do
+              [ -r "$env_f" ] || continue
+              [ "$(stat -c '%u' "$env_f" 2>/dev/null)" = "$TARGET_UID" ] || continue
+              d_val="$(tr '\0' '\n' < "$env_f" 2>/dev/null | awk -F= '/^DISPLAY=/{print $2; exit}')"
+              if [ -n "$d_val" ]; then DETECTED_DISPLAY="$d_val"; break; fi
+            done
+            DBUS_ARG=""
+            [ -S "$USER_RUNTIME_DIR/bus" ] && DBUS_ARG="DBUS_SESSION_BUS_ADDRESS=unix:path=$USER_RUNTIME_DIR/bus"
+            su -s /bin/bash "$TARGET_USER" -c "nohup env HOME='$USER_HOME' XDG_RUNTIME_DIR='$USER_RUNTIME_DIR' DISPLAY='$DETECTED_DISPLAY' XAUTHORITY='$USER_HOME/.Xauthority' $DBUS_ARG '$APP_DIR/Abinfo_Signer_Offline' --background >/dev/null 2>&1 &" || true
+          fi
+          exit 0
+          EOF
+          chmod 755 "$STAGE/DEBIAN/postinst"
+
+          cat <<'EOF' > "$STAGE/DEBIAN/prerm"
+          #!/bin/bash
+          pkill -x "Abinfo_Signer_Offline" 2>/dev/null || true
+          exit 0
+          EOF
+          chmod 755 "$STAGE/DEBIAN/prerm"
+
+          cat <<'EOF' > "$STAGE/DEBIAN/postrm"
+          #!/bin/bash
+          if [ "$1" = "purge" ]; then
+            rm -rf /opt/abinfo-signer
+            rm -f /usr/local/share/ca-certificates/ab_infotech_ca_cert.crt
+            update-ca-certificates >/dev/null 2>&1 || true
+          fi
+          exit 0
+          EOF
+          chmod 755 "$STAGE/DEBIAN/postrm"
+
+          dpkg-deb --root-owner-group --build "$STAGE" dist/Abinfo_Signer_Linux.deb
+          dpkg-deb -I dist/Abinfo_Signer_Linux.deb
 
       - name: Upload Linux Artifact
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: Abinfo_Signer_Linux_x64
-          path: dist/Abinfo_Signer_Linux_x64.tar.gz
+          path: dist/Abinfo_Signer_Linux.deb
           if-no-files-found: error
 
       # -------------------------------------------------------------
@@ -151,21 +301,38 @@ jobs:
         run: |
           pyinstaller --onefile --windowed --icon=app_icon.icns --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._darwin --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageFilter --hidden-import PIL.ImageOps --hidden-import PIL.ImageSequence --hidden-import PIL.ImageChops --hidden-import AppKit --hidden-import Foundation --hidden-import objc --add-data "app_icon.png:." --add-data "version.json:." --name "Abinfo_Signer_Offline" server_mac.py
           ./dist/Abinfo_Signer_Offline.app/Contents/MacOS/Abinfo_Signer_Offline --smoke-test
-          cp install_mac.sh dist/install.sh && tr -d '\r' < install_mac.sh > dist/install.sh && chmod +x dist/install.sh
-          cp ab_infotech_ca_cert.cer dist/
-          cp app_icon.png dist/icon.png
-          cp version.json dist/
-          mkdir -p dist/drivers/macos
-          cp drivers/macos/*.dylib dist/drivers/macos/ 2>/dev/null || true
-          cp drivers/macos/opensc-pkcs11.so dist/drivers/macos/ 2>/dev/null || true
-          cd dist && zip -r Abinfo_Signer_macOS.zip Abinfo_Signer_Offline.app install.sh ab_infotech_ca_cert.cer icon.png version.json drivers
+          APP_BUNDLE="dist/Abinfo_Signer_Offline.app"
+          mkdir -p "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/MacOS/drivers/macos"
+          cp ab_infotech_ca_cert.cer version.json "$APP_BUNDLE/Contents/Resources/" || true
+          cp app_icon.png "$APP_BUNDLE/Contents/Resources/icon.png" || true
+          cp ab_infotech_ca_cert.cer version.json "$APP_BUNDLE/Contents/MacOS/" || true
+          for drv in drivers/macos/*.dylib drivers/macos/opensc-pkcs11.so; do
+            [ -f "$drv" ] || continue
+            [ "$(wc -c < "$drv")" -ge 40960 ] && cp -f "$drv" "$APP_BUNDLE/Contents/MacOS/drivers/macos/" || true
+          done
+          if command -v brew >/dev/null 2>&1; then
+            brew install opensc 2>/dev/null || true
+            OPENSC_PREFIX="$(brew --prefix opensc 2>/dev/null || true)"
+            if [ -n "$OPENSC_PREFIX" ] && [ -f "$OPENSC_PREFIX/lib/opensc-pkcs11.so" ]; then
+              cp -fL "$OPENSC_PREFIX/lib/opensc-pkcs11.so" "$APP_BUNDLE/Contents/MacOS/drivers/macos/" || true
+            fi
+          fi
+          xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+          codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
+
+          DMG_STAGE="dist/dmg_stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/Abinfo_Signer_Offline.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "A B INFOTECH Signer" -srcfolder "$DMG_STAGE" -ov -format UDZO dist/Abinfo_Signer_macOS.dmg
 
       - name: Upload macOS Artifact
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: Abinfo_Signer_macOS
-          path: dist/Abinfo_Signer_macOS.zip
+          path: dist/Abinfo_Signer_macOS.dmg
           if-no-files-found: error
 
   # -------------------------------------------------------------
@@ -224,8 +391,8 @@ jobs:
         run: |
           mkdir -p release_assets
           cp artifacts/Abinfo_Signer_Windows_Setup/Abinfo_Signer_Windows_Setup.exe release_assets/Abinfo_Signer_Windows_Setup.exe 2>/dev/null || true
-          cp artifacts/Abinfo_Signer_Linux_x64/Abinfo_Signer_Linux_x64.tar.gz release_assets/Abinfo_Signer_Linux.tar.gz 2>/dev/null || true
-          cp artifacts/Abinfo_Signer_macOS/Abinfo_Signer_macOS.zip release_assets/Abinfo_Signer_macOS.zip 2>/dev/null || true
+          cp artifacts/Abinfo_Signer_Linux_x64/Abinfo_Signer_Linux.deb release_assets/Abinfo_Signer_Linux.deb 2>/dev/null || true
+          cp artifacts/Abinfo_Signer_macOS/Abinfo_Signer_macOS.dmg release_assets/Abinfo_Signer_macOS.dmg 2>/dev/null || true
           if [ -f "artifacts/Abinfo_Signer_Android/Abinfo_Signer_Android.apk" ]; then
             cp artifacts/Abinfo_Signer_Android/Abinfo_Signer_Android.apk release_assets/Abinfo_Signer_Android.apk
           elif [ -f "Abinfo_Signer_Android.apk" ]; then
@@ -246,6 +413,6 @@ jobs:
             Direct download links for official website integration:
             - **Windows Setup Installer**: [Abinfo_Signer_Windows_Setup.exe](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Windows_Setup.exe)
             - **Android APK (Mobile Server & Signer)**: [Abinfo_Signer_Android.apk](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Android.apk)
-            - **macOS Bundle**: [Abinfo_Signer_macOS.zip](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_macOS.zip)
-            - **Linux Package**: [Abinfo_Signer_Linux.tar.gz](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Linux.tar.gz)
+            - **macOS Disk Image (.dmg)**: [Abinfo_Signer_macOS.dmg](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_macOS.dmg)
+            - **Linux Installer (.deb)**: [Abinfo_Signer_Linux.deb](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Linux.deb)
           files: release_assets/*

@@ -185,6 +185,8 @@ try:
 
     from pyhanko.stamp import StaticStampStyle
 
+    from pyhanko.pdf_utils import content as ph_content, layout as ph_layout
+
     from pyhanko.sign.pkcs11 import PKCS11Signer
 
     from pyhanko.sign.timestamps import HTTPTimeStamper
@@ -3644,6 +3646,193 @@ def build_signature_stamp_lines(cert, reason="", location="", contact="", appear
     return header_title, body_lines
 
 
+def _prioritize_stamp_body_lines(body_lines, max_lines):
+    """Select the most essential signature metadata lines when box height is constrained."""
+    if not body_lines or len(body_lines) <= max_lines:
+        return list(body_lines)
+    n = len(body_lines)
+
+    def _line_priority(idx, item):
+        txt = str(item[0] or "")
+        low = txt.lower()
+        if idx == 0:
+            return (0, idx)
+        if low.startswith("date:"):
+            return (1, idx)
+        if low.startswith("reason:"):
+            return (2, idx)
+        if low.startswith("location:") or low.startswith("loc:"):
+            return (3, idx)
+        if low.startswith("organization:") or low.startswith("org:"):
+            return (4, idx)
+        if low.startswith("unit:"):
+            return (5, idx)
+        if low.startswith("issuer:"):
+            return (6, idx)
+        if low.startswith("contact:"):
+            return (7, idx)
+        return (8, idx)
+
+    ranked = sorted(range(n), key=lambda idx: _line_priority(idx, body_lines[idx]))
+    keep_set = set(ranked[:max_lines])
+    return [body_lines[i] for i in range(n) if i in keep_set]
+
+
+def _fit_header_title_to_width(header_title, max_w, hh, measure_fn):
+    """Pick a legible header font size and compact wording if needed to fit inside narrow cards."""
+    raw = str(header_title or "Digitally Signed").strip() or "Digitally Signed"
+    candidates = [raw]
+    low = raw.lower()
+    if "digitally signed by" in low:
+        candidates.extend(["Digitally Signed", "Signed by:", "Signed"])
+    elif "digitally signed" in low:
+        candidates.extend(["SIGNED", "Signed"])
+    else:
+        candidates.append("Signed")
+
+    ideal_f = max(min(hh * 0.50, 9.5), 3.8)
+    min_f = max(min(hh * 0.36, 4.4), 3.2)
+
+    for idx, cand in enumerate(candidates):
+        w_ideal = measure_fn(cand, True, ideal_f)
+        if w_ideal <= max_w or max_w <= 6.0:
+            return cand, ideal_f
+        shrink_floor = min_f if idx == 0 else max(min_f * 0.90, 2.8)
+        scaled_f = ideal_f * (max_w / max(w_ideal, 1e-6)) * 0.98
+        if scaled_f >= shrink_floor:
+            return cand, scaled_f
+
+    cand = candidates[-1]
+    f_use = max(min_f * 0.90, 2.8)
+    txt = cand
+    while len(txt) > 3 and measure_fn(txt, True, f_use) > max_w:
+        txt = txt[:-4] + "..." if len(txt) > 4 else txt[:-1]
+    if measure_fn(txt, True, f_use) > max_w and len(txt) > 1:
+        txt = txt[0]
+    return txt, f_use
+
+
+def _layout_signature_card(aw, ah, header_title, body_lines, measure_fn, eff_logo_aspect=None, appearance_opts=None):
+    """Compute proportional, non-overflowing 3D card layout across tiny, medium, and large signature boxes."""
+    if appearance_opts is None:
+        appearance_opts = {}
+
+    aw = max(float(aw or 140.0), 16.0)
+    ah = max(float(ah or 60.0), 12.0)
+    min_dim = min(aw, ah)
+
+    hh = min(max(ah * 0.23, 6.0), 26.0, ah * 0.28)
+    body_h = max(ah - hh, 6.0)
+
+    r_pt = min(max(min_dim * 0.08, 1.8), 10.0, hh * 0.44)
+    r_pct = min(max(r_pt / min_dim, 0.02), 0.15)
+    header_r_pct = min(max(r_pt / max(hh, 1.0), 0.02), 0.45)
+    border_w = min(max(min_dim * 0.022, 0.55), 1.6)
+
+    shadow_scale = min(1.0, max(0.28, min_dim / 85.0))
+    shadows = [
+        (off_x * shadow_scale, off_y * shadow_scale, alpha)
+        for off_x, off_y, alpha in [(4.0, 5.0, 0.04), (2.8, 3.8, 0.07), (1.8, 2.5, 0.11), (0.8, 1.2, 0.16)]
+    ]
+
+    badge_r = min(hh * 0.28, 6.5, max(aw * 0.08, 1.5))
+    pad_left_hdr = max(min(aw * 0.04, 8.0), 3.0)
+    badge_cx_off = pad_left_hdr + badge_r
+    hdr_gap = max(min(hh * 0.30, 8.0), 2.5)
+    hdr_x_off = badge_cx_off + badge_r + hdr_gap
+    hdr_right_pad = max(min(aw * 0.04, 6.0), 2.5)
+    max_hdr_w = max(aw - hdr_x_off - hdr_right_pad, 6.0)
+    hdr_text, header_f = _fit_header_title_to_width(header_title, max_hdr_w, hh, measure_fn)
+
+    tick_ts = min(aw * 0.20, body_h * 0.42)
+    tick_stroke_w = max(min(tick_ts * 0.24, 5.5), 1.35)
+    tick_alpha = 0.18 if (body_h >= 24.0 and aw >= 65.0) else 0.12
+
+    wm_text = 'DIGITALLY SIGNED'
+    wm_f = max(min(body_h * 0.18, aw * 0.068, 13.0), 4.8)
+    wm_w = measure_fn(wm_text, True, wm_f)
+    show_wm_text = bool(body_h >= 36.0 and aw >= 135.0 and wm_w < aw * 0.65)
+    wm_pad_r = max(min(aw * 0.06, 12.0), 5.0)
+    wm_pad_b = max(min(body_h * 0.10, 6.0), 3.0)
+
+    has_logo = False
+    logo_x_off = max(min(aw * 0.05, 10.0), 3.5)
+    logo_w = 0.0
+    logo_h = 0.0
+    logo_y_off_in_body = 0.0
+    if eff_logo_aspect and aw >= 60.0 and body_h >= 16.0:
+        aspect = max(float(eff_logo_aspect), 0.2)
+        target_h = body_h * 0.80
+        target_w = min(target_h * aspect, aw * 0.24)
+        target_h = target_w / aspect
+        logo_w = target_w
+        logo_h = target_h
+        logo_y_off_in_body = (body_h - target_h) / 2.0
+        has_logo = True
+
+    base_left_pad = max(min(aw * 0.06, 12.0), 4.0)
+    logo_gap = max(min(aw * 0.04, 6.0), 3.0)
+    left_pad = (logo_x_off + logo_w + logo_gap) if has_logo else base_left_pad
+    right_pad = max(min(aw * 0.045, 8.0), 3.5)
+    avail_w = max(aw - left_pad - right_pad, 14.0)
+
+    pad_top = min(max(body_h * 0.07, 1.5), 4.0)
+    pad_bot = min(max(body_h * 0.07, 1.5), 4.5)
+    body_avail_h = max(body_h - pad_top - pad_bot, 4.0)
+
+    min_readable_spacing = 4.2
+    max_fit_lines = max(1, int(body_avail_h / min_readable_spacing))
+    kept_lines = _prioritize_stamp_body_lines(body_lines, max_fit_lines)
+
+    m = max(len(kept_lines), 1)
+    spacing = min(body_avail_h / m, 16.0)
+    extra_v = max((body_avail_h - spacing * m) * 0.35, 0.0)
+    base_f = min(max(spacing * 0.72, 2.6), 10.5)
+    min_body_f = max(min(base_f * 0.74, 3.3), 2.5)
+
+    laid_out_lines = []
+    for idx, (txt, is_b, col) in enumerate(kept_lines):
+        f_size = min(base_f * (1.12 if idx == 0 else (1.02 if is_b else 0.95)), spacing * 0.86)
+        txt_str = str(txt or "")
+        w_t = measure_fn(txt_str, bool(is_b), f_size)
+        if w_t > (avail_w * 0.94) and f_size > min_body_f:
+            f_size = max(f_size * ((avail_w * 0.94) / max(w_t, 1e-6)), min_body_f)
+        render_txt = txt_str
+        while len(render_txt) > 4 and measure_fn(render_txt, bool(is_b), f_size) > avail_w:
+            render_txt = render_txt[:-4] + "..."
+        if measure_fn(render_txt, bool(is_b), f_size) > avail_w:
+            while len(render_txt) > 1 and measure_fn(render_txt, bool(is_b), f_size) > avail_w:
+                render_txt = render_txt[:-1]
+
+        slot_mid_from_body_top = pad_top + extra_v + (idx + 0.5) * spacing
+        baseline_from_body_top = slot_mid_from_body_top + f_size * 0.32
+        baseline_from_card_bot = body_h - baseline_from_body_top
+        laid_out_lines.append({
+            "text": render_txt,
+            "bold": bool(is_b),
+            "color": col,
+            "font_size": f_size,
+            "y_from_body_top": baseline_from_body_top,
+            "y_from_card_bot": baseline_from_card_bot,
+        })
+
+    return {
+        "aw": aw, "ah": ah,
+        "hh": hh, "body_h": body_h,
+        "r_pt": r_pt, "r_pct": r_pct, "header_r_pct": header_r_pct,
+        "border_w": border_w,
+        "shadows": shadows,
+        "badge_r": badge_r, "badge_cx_off": badge_cx_off,
+        "hdr_x_off": hdr_x_off, "hdr_text": hdr_text, "header_f": header_f,
+        "tick_ts": tick_ts, "tick_stroke_w": tick_stroke_w, "tick_alpha": tick_alpha,
+        "show_wm_text": show_wm_text, "wm_text": wm_text, "wm_f": wm_f,
+        "wm_w": wm_w, "wm_pad_r": wm_pad_r, "wm_pad_b": wm_pad_b,
+        "has_logo": has_logo, "logo_x_off": logo_x_off,
+        "logo_y_off_in_body": logo_y_off_in_body, "logo_w": logo_w, "logo_h": logo_h,
+        "left_pad": left_pad,
+        "lines": laid_out_lines,
+    }
+
 
 def draw_incremental_overlay_layer(pdf_bytes, areas, cert, reason="", location="", contact="", logo_path=None, appearance_opts=None):
 
@@ -3722,99 +3911,72 @@ def draw_incremental_overlay_layer(pdf_bytes, areas, cert, reason="", location="
 
 
             # Classic Verified Green Theme & Checkmark Badge
-
             theme_hdr = (0.05, 0.44, 0.41)
-
             badge_col = (0.06, 0.72, 0.50)
-
             badge_icon = "CHECK"
 
+            eff_logo = logo_path if (logo_path and os.path.exists(logo_path)) else None
+            eff_logo_aspect = None
+            if eff_logo:
+                try:
+                    from PIL import Image as PIL_Image
+                    im_w, im_h = PIL_Image.open(eff_logo).size
+                    eff_logo_aspect = im_w / float(max(im_h, 1))
+                except Exception:
+                    eff_logo_aspect = 1.0
 
+            def _fitz_measure(txt, is_b, fs):
+                return fitz.get_text_length(txt, fontname=('hebo' if is_b else 'helv'), fontsize=fs)
 
-            # Proportional geometry calculations
+            lay = _layout_signature_card(
+                aw, ah, header_title, body_lines, _fitz_measure,
+                eff_logo_aspect=eff_logo_aspect, appearance_opts=appearance_opts
+            )
+            r_pt = lay["r_pt"]
+            r_pct = lay["r_pct"]
+            hh = lay["hh"]
+            header_r_pct = lay["header_r_pct"]
+            border_w = lay["border_w"]
 
-            r_pt = min(max(ah * 0.075, 4.0), 10.0)
-
-            r_pct = min(max(r_pt / min(aw, ah), 0.03), 0.15)
-
-            hh = max(min(ah * 0.25, 26.0), 16.0)
-
-            header_r_pct = min(r_pt / max(hh, 1.0), 0.45)
-
-
-
-            # 1. 3D Card Soft Drop Shadows (multi-layered diffuse realistic depth)
-
-            for off_x, off_y, alpha in [(4.0, 5.0, 0.04), (2.8, 3.8, 0.07), (1.8, 2.5, 0.11), (0.8, 1.2, 0.16)]:
-
+            # 1. 3D Card Soft Drop Shadows (scaled cleanly for small cards)
+            for off_x, off_y, alpha in lay["shadows"]:
                 page.draw_rect(
-
                     fitz.Rect(ax + off_x, ay + off_y, ax + aw + off_x, ay + ah + off_y),
-
                     fill=(0.06, 0.09, 0.16), color=None, radius=r_pct, fill_opacity=alpha
-
                 )
 
-
-
             # 2. Card White Body Background
-
             page.draw_rect(
-
                 fitz.Rect(ax, ay, ax + aw, ay + ah),
-
                 fill=(1, 1, 1),
-
                 color=theme_hdr if appearance_opts.get('show_border', True) else None,
-
                 radius=r_pct,
-
-                width=1.6 if appearance_opts.get('show_border', True) else 0
-
+                width=border_w if appearance_opts.get('show_border', True) else 0
             )
-
-
 
             # 3. Header Banner (top rounded corners, square bottom)
-
             page.draw_rect(
-
                 fitz.Rect(ax, ay, ax + aw, ay + hh),
-
                 fill=theme_hdr, color=None, radius=header_r_pct
-
             )
-
             page.draw_rect(
-
                 fitz.Rect(ax, ay + hh - r_pt, ax + aw, ay + hh),
-
                 fill=theme_hdr, color=None
-
             )
-
-
 
             # 3D Highlight Sheen across top of header (subtle glass reflection)
-
-            page.draw_rect(
-
-                fitz.Rect(ax + r_pt * 0.5, ay + 1.2, ax + aw - r_pt * 0.5, ay + hh * 0.38),
-
-                fill=(1, 1, 1), color=None, fill_opacity=0.14
-
-            )
-
-
+            sheen_top = ay + min(1.2, hh * 0.14)
+            sheen_bot = ay + hh * 0.38
+            if sheen_bot > sheen_top + 0.3 and aw > r_pt + 2.0:
+                page.draw_rect(
+                    fitz.Rect(ax + r_pt * 0.5, sheen_top, ax + aw - r_pt * 0.5, sheen_bot),
+                    fill=(1, 1, 1), color=None, fill_opacity=0.14
+                )
 
             # 4. Circular Badge + Icon (Check ✓, Question ?, or Cross ✗)
-
-            badge_r = min(hh * 0.28, 6.5)
-
-            badge_cx = ax + max(aw * 0.04, 8.0) + badge_r
-
+            badge_r = lay["badge_r"]
+            badge_cx = ax + lay["badge_cx_off"]
             badge_cy = ay + hh * 0.5
-
             page.draw_circle(fitz.Point(badge_cx, badge_cy), badge_r, fill=badge_col, color=None)
 
 
@@ -3827,15 +3989,12 @@ def draw_incremental_overlay_layer(pdf_bytes, areas, cert, reason="", location="
 
                 p3 = fitz.Point(badge_cx + badge_r * 0.50, badge_cy - badge_r * 0.42)
 
-                page.draw_polyline([p1, p2, p3], color=(1, 1, 1), width=max(1.4, badge_r * 0.26), lineJoin=1, lineCap=1)
+                page.draw_polyline([p1, p2, p3], color=(1, 1, 1), width=max(0.8, badge_r * 0.26), lineJoin=1, lineCap=1)
 
             elif badge_icon == "X":
-
                 d = badge_r * 0.44
-
-                page.draw_line(fitz.Point(badge_cx - d, badge_cy - d), fitz.Point(badge_cx + d, badge_cy + d), color=(1, 1, 1), width=max(1.4, badge_r * 0.26), lineCap=1)
-
-                page.draw_line(fitz.Point(badge_cx - d, badge_cy + d), fitz.Point(badge_cx + d, badge_cy - d), color=(1, 1, 1), width=max(1.4, badge_r * 0.26), lineCap=1)
+                page.draw_line(fitz.Point(badge_cx - d, badge_cy - d), fitz.Point(badge_cx + d, badge_cy + d), color=(1, 1, 1), width=max(0.8, badge_r * 0.26), lineCap=1)
+                page.draw_line(fitz.Point(badge_cx - d, badge_cy + d), fitz.Point(badge_cx + d, badge_cy - d), color=(1, 1, 1), width=max(0.8, badge_r * 0.26), lineCap=1)
 
             elif badge_icon == "?":
 
@@ -3845,218 +4004,83 @@ def draw_incremental_overlay_layer(pdf_bytes, areas, cert, reason="", location="
 
 
 
-            # Header Title Text (Bold White)
-
-            header_f = max(min(hh * 0.44, 9.5), 5.5)
-
-            text_y = ay + hh * 0.5 + header_f * 0.35
-
+            # Header Title Text (Bold White, width-clamped)
+            header_f = lay["header_f"]
+            text_y = ay + hh * 0.5 + header_f * 0.33
             page.insert_text(
-
-                fitz.Point(badge_cx + badge_r + 8, text_y),
-
-                header_title,
-
+                fitz.Point(ax + lay["hdr_x_off"], text_y),
+                lay["hdr_text"],
                 fontsize=header_f, fontname='hebo', color=(1, 1, 1)
-
             )
 
-
-
             # 5. Background Watermarks in Card Body
-
             body_top = ay + hh
-
-            body_h = max(ah - hh, 10.0)
-
-
+            body_h = lay["body_h"]
 
             # Watermark 1: Checkmark, Question Mark, or Cross on right side
-
             if appearance_opts.get('show_tick', True):
-
                 tick_cx = ax + aw * 0.74
-
                 tick_cy = body_top + body_h * 0.48
-
-                ts = min(aw * 0.22, body_h * 0.44)
-
+                ts = lay["tick_ts"]
                 if badge_icon == "CHECK":
-
                     w_p1 = fitz.Point(tick_cx - ts, tick_cy)
-
                     w_p2 = fitz.Point(tick_cx - ts * 0.20, tick_cy + ts * 0.65)
-
                     w_p3 = fitz.Point(tick_cx + ts * 0.85, tick_cy - ts * 0.75)
-
                     page.draw_polyline(
-
                         [w_p1, w_p2, w_p3],
-
                         color=theme_hdr,
-
-                        width=max(5.5, ts * 0.24),
-
-                        stroke_opacity=0.18,
-
+                        width=lay["tick_stroke_w"],
+                        stroke_opacity=lay["tick_alpha"],
                         lineJoin=1,
-
                         lineCap=1
-
                     )
-
                 elif badge_icon == "X":
-
                     xd = ts * 0.75
-
-                    page.draw_line(fitz.Point(tick_cx - xd, tick_cy - xd), fitz.Point(tick_cx + xd, tick_cy + xd), color=theme_hdr, width=max(5.5, ts * 0.24), stroke_opacity=0.18, lineCap=1)
-
-                    page.draw_line(fitz.Point(tick_cx - xd, tick_cy + xd), fitz.Point(tick_cx + xd, tick_cy - xd), color=theme_hdr, width=max(5.5, ts * 0.24), stroke_opacity=0.18, lineCap=1)
-
+                    page.draw_line(fitz.Point(tick_cx - xd, tick_cy - xd), fitz.Point(tick_cx + xd, tick_cy + xd), color=theme_hdr, width=lay["tick_stroke_w"], stroke_opacity=lay["tick_alpha"], lineCap=1)
+                    page.draw_line(fitz.Point(tick_cx - xd, tick_cy + xd), fitz.Point(tick_cx + xd, tick_cy - xd), color=theme_hdr, width=lay["tick_stroke_w"], stroke_opacity=lay["tick_alpha"], lineCap=1)
                 elif badge_icon == "?":
-
-                    qf = max(ts * 1.8, 18.0)
-
-                    page.insert_text(fitz.Point(tick_cx - qf * 0.25, tick_cy + qf * 0.35), "?", fontsize=qf, fontname="hebo", color=theme_hdr, fill_opacity=0.18)
+                    qf = max(ts * 1.8, 12.0)
+                    page.insert_text(fitz.Point(tick_cx - qf * 0.25, tick_cy + qf * 0.35), "?", fontsize=qf, fontname="hebo", color=theme_hdr, fill_opacity=lay["tick_alpha"])
 
 
 
-            # Watermark 2: Subtle 'DIGITALLY SIGNED' text in bottom-right corner
-
-            wm_text = 'DIGITALLY SIGNED'
-
-            wm_f = max(min(body_h * 0.19, aw * 0.07, 13.0), 5.5)
-
-            wm_w = fitz.get_text_length(wm_text, fontname='hebo', fontsize=wm_f)
-
-            if wm_w < aw * 0.68:
-
+            # Watermark 2: Subtle 'DIGITALLY SIGNED' text in bottom-right corner (larger cards only)
+            if lay["show_wm_text"]:
                 page.insert_text(
-
-                    fitz.Point(ax + aw - wm_w - 12, ay + ah - 6),
-
-                    wm_text,
-
-                    fontsize=wm_f, fontname='hebo',
-
+                    fitz.Point(ax + aw - lay["wm_w"] - lay["wm_pad_r"], ay + ah - lay["wm_pad_b"]),
+                    lay["wm_text"],
+                    fontsize=lay["wm_f"], fontname='hebo',
                     color=theme_hdr, fill_opacity=0.12
+                )
 
+            # 6. Left Custom Logo (if configured and exists)
+            if lay["has_logo"] and eff_logo:
+                try:
+                    logo_x = ax + lay["logo_x_off"]
+                    logo_y = body_top + lay["logo_y_off_in_body"]
+                    page.insert_image(
+                        fitz.Rect(logo_x, logo_y, logo_x + lay["logo_w"], logo_y + lay["logo_h"]),
+                        filename=eff_logo
+                    )
+                except Exception as e:
+                    logger.warning(f"PyMuPDF custom logo overlay error: {e}")
+
+            # 7. Body Text Typography (Dynamic Scaling & Strict Anti-Overlap)
+            for ln in lay["lines"]:
+                fn = 'hebo' if ln["bold"] else 'helv'
+                page.insert_text(
+                    fitz.Point(ax + lay["left_pad"], body_top + ln["y_from_body_top"]),
+                    ln["text"],
+                    fontsize=ln["font_size"], fontname=fn, color=ln["color"]
                 )
 
 
 
-            # 6. Left Custom Logo (if configured and exists)
-
-            has_logo = False
-
-            logo_w = 0.0
-
-            eff_logo = logo_path if (logo_path and os.path.exists(logo_path)) else None
-
-            if eff_logo:
-
-                try:
-
-                    from PIL import Image as PIL_Image
-
-                    try:
-
-                        im_w, im_h = PIL_Image.open(eff_logo).size
-
-                        aspect = im_w / float(im_h)
-
-                    except Exception:
-
-                        aspect = 1.0
-
-                    target_h = body_h * 0.82
-
-                    target_w = min(target_h * aspect, aw * 0.28)
-
-                    target_h = target_w / aspect
-
-                    logo_w = target_w
-
-                    logo_x = ax + 10
-
-                    logo_y = body_top + (body_h - target_h) / 2
-
-                    page.insert_image(
-
-                        fitz.Rect(logo_x, logo_y, logo_x + target_w, logo_y + target_h),
-
-                        filename=eff_logo
-
-                    )
-
-                    has_logo = True
-
-                except Exception as e:
-
-                    logger.warning(f"PyMuPDF custom logo overlay error: {e}")
-
-
-
-            # 7. Body Text Typography (Dynamic Scaling & Strict Anti-Overlap)
-
-            left_pad = (logo_w + 16) if has_logo else 12
-
-            right_pad = 8
-
-            avail_w = max(aw - left_pad - right_pad, 20.0)
-
-            body_avail_h = max(body_h - 10, 10.0)
-
-
-
-            n = len(body_lines)
-
-            spacing = body_avail_h / max(n, 1)
-
-            # Mathematically bounds font size below line spacing so lines NEVER collide vertically
-
-            base_f = min(max(spacing * 0.72, 2.5), 10.5)
-
-            cur_y = body_top + 4 + base_f * 0.88
-
-
-
-            for idx, (txt, is_b, col) in enumerate(body_lines):
-
-                f_size = min(base_f * (1.12 if idx == 0 else (1.02 if is_b else 0.95)), spacing * 0.88)
-
-                fn = 'hebo' if is_b else 'helv'
-
-                w_t = fitz.get_text_length(txt, fontname=fn, fontsize=f_size)
-
-                if w_t > (avail_w * 0.92) and f_size > 2.5:
-
-                    f_size = max(f_size * (avail_w * 0.92 / w_t), 2.5)
-
-                    w_t = fitz.get_text_length(txt, fontname=fn, fontsize=f_size)
-
-                render_txt = txt
-
-                while len(render_txt) > 4 and fitz.get_text_length(render_txt, fontname=fn, fontsize=f_size) > avail_w:
-
-                    render_txt = render_txt[:-4] + "..."
-
-                page.insert_text(fitz.Point(ax + left_pad, cur_y), render_txt, fontsize=f_size, fontname=fn, color=col)
-
-                cur_y += spacing
-
-
-
             # 8. Crisp Outer Border Stroke
-
             if appearance_opts.get('show_border', True):
-
                 page.draw_rect(
-
                     fitz.Rect(ax, ay, ax + aw, ay + ah),
-
-                    fill=None, color=theme_hdr, radius=r_pct, width=1.6
-
+                    fill=None, color=theme_hdr, radius=r_pct, width=border_w
                 )
 
 
@@ -4085,6 +4109,256 @@ def draw_incremental_overlay_layer(pdf_bytes, areas, cert, reason="", location="
 
                 pass
 
+
+
+def _draw_reportlab_card_on_canvas(c, ax, ay, aw, ah, header_title, body_lines, logo_path=None, appearance_opts=None):
+    """Draw the proportional 3D digital signature card onto a ReportLab canvas within (ax, ay, aw, ah)."""
+    if appearance_opts is None:
+        appearance_opts = {}
+
+    eff_logo = logo_path if (logo_path and os.path.exists(logo_path)) else None
+    eff_logo_aspect = None
+    if eff_logo:
+        try:
+            from PIL import Image as PIL_Image
+            im_w, im_h = PIL_Image.open(eff_logo).size
+            eff_logo_aspect = im_w / float(max(im_h, 1))
+        except Exception:
+            eff_logo_aspect = 1.0
+
+    def _rl_measure(txt, is_b, fs):
+        return c.stringWidth(txt, ('Helvetica-Bold' if is_b else 'Helvetica'), fs)
+
+    lay = _layout_signature_card(
+        aw, ah, header_title, body_lines, _rl_measure,
+        eff_logo_aspect=eff_logo_aspect, appearance_opts=appearance_opts
+    )
+    r_pt = lay["r_pt"]
+    hh = lay["hh"]
+    border_w = lay["border_w"]
+
+    tr, tg, tb = 0.05, 0.44, 0.41
+    br, bg, bb = 0.06, 0.72, 0.50
+    badge_icon = "CHECK"
+
+    for off_x, off_y, alpha in lay["shadows"]:
+        c.setFillColor(Color(0.06, 0.09, 0.16, alpha=alpha))
+        c.roundRect(ax + off_x, ay - off_y, aw, ah, r_pt, fill=1, stroke=0)
+
+    c.setFillColor(Color(1, 1, 1))
+    c.setStrokeColor(Color(tr, tg, tb))
+    c.setLineWidth(border_w)
+    c.roundRect(ax, ay, aw, ah, r_pt, fill=1, stroke=1 if appearance_opts.get('show_border', True) else 0)
+
+    c.setFillColor(Color(tr, tg, tb))
+    c.roundRect(ax, ay + ah - hh, aw, hh, r_pt, fill=1, stroke=0)
+    c.rect(ax, ay + ah - hh, aw, r_pt, fill=1, stroke=0)
+
+    sheen_h = hh * 0.38 - min(1.2, hh * 0.14)
+    if sheen_h > 0.3 and aw > r_pt + 2.0:
+        c.setFillColor(Color(1, 1, 1, alpha=0.14))
+        c.rect(ax + r_pt * 0.5, ay + ah - hh * 0.38, aw - r_pt, sheen_h, fill=1, stroke=0)
+
+    badge_r = lay["badge_r"]
+    badge_cx = ax + lay["badge_cx_off"]
+    badge_cy = ay + ah - hh * 0.5
+    c.setFillColor(Color(br, bg, bb))
+    c.circle(badge_cx, badge_cy, badge_r, fill=1, stroke=0)
+
+    c.setStrokeColor(Color(1, 1, 1))
+    c.setFillColor(Color(1, 1, 1))
+    c.setLineWidth(max(0.8, badge_r * 0.26))
+    c.setLineJoin(1)
+    c.setLineCap(1)
+
+    if badge_icon == "CHECK":
+        p = c.beginPath()
+        p.moveTo(badge_cx - badge_r * 0.46, badge_cy - badge_r * 0.02)
+        p.lineTo(badge_cx - badge_r * 0.10, badge_cy - badge_r * 0.40)
+        p.lineTo(badge_cx + badge_r * 0.50, badge_cy + badge_r * 0.42)
+        c.drawPath(p, 1, 0)
+    elif badge_icon == "X":
+        d = badge_r * 0.44
+        c.line(badge_cx - d, badge_cy - d, badge_cx + d, badge_cy + d)
+        c.line(badge_cx - d, badge_cy + d, badge_cx + d, badge_cy - d)
+    elif badge_icon == "?":
+        q_sz = max(badge_r * 1.55, 4.5)
+        c.setFont('Helvetica-Bold', q_sz)
+        c.drawString(badge_cx - q_sz * 0.26, badge_cy - q_sz * 0.34, "?")
+
+    header_f = lay["header_f"]
+    c.setFont('Helvetica-Bold', header_f)
+    c.setFillColor(Color(1, 1, 1))
+    c.drawString(ax + lay["hdr_x_off"], ay + ah - hh * 0.5 - header_f * 0.33, lay["hdr_text"])
+
+    body_h = lay["body_h"]
+    if appearance_opts.get('show_tick', True):
+        tick_cx = ax + aw * 0.74
+        tick_cy = ay + body_h * 0.48
+        ts = lay["tick_ts"]
+        c.setStrokeColor(Color(tr, tg, tb, alpha=lay["tick_alpha"]))
+        c.setLineWidth(lay["tick_stroke_w"])
+        c.setLineJoin(1)
+        c.setLineCap(1)
+        if badge_icon == "CHECK":
+            w_p = c.beginPath()
+            w_p.moveTo(tick_cx - ts, tick_cy)
+            w_p.lineTo(tick_cx - ts * 0.20, tick_cy - ts * 0.65)
+            w_p.lineTo(tick_cx + ts * 0.85, tick_cy + ts * 0.75)
+            c.drawPath(w_p, 1, 0)
+        elif badge_icon == "X":
+            xd = ts * 0.75
+            c.line(tick_cx - xd, tick_cy - xd, tick_cx + xd, tick_cy + xd)
+            c.line(tick_cx - xd, tick_cy + xd, tick_cx + xd, tick_cy - xd)
+        elif badge_icon == "?":
+            qf = max(ts * 1.8, 12.0)
+            c.setFont('Helvetica-Bold', qf)
+            c.setFillColor(Color(tr, tg, tb, alpha=lay["tick_alpha"]))
+            c.drawString(tick_cx - qf * 0.25, tick_cy - qf * 0.34, "?")
+
+    if lay["show_wm_text"]:
+        c.setFont('Helvetica-Bold', lay["wm_f"])
+        c.setFillColor(Color(tr, tg, tb, alpha=0.12))
+        c.drawString(ax + aw - lay["wm_w"] - lay["wm_pad_r"], ay + lay["wm_pad_b"], lay["wm_text"])
+
+    if lay["has_logo"] and eff_logo:
+        try:
+            c.setFillAlpha(1.0)
+            c.setStrokeAlpha(1.0)
+            c.setFillColor(Color(1, 1, 1))
+            c.drawImage(
+                eff_logo,
+                ax + lay["logo_x_off"],
+                ay + lay["logo_y_off_in_body"],
+                width=lay["logo_w"],
+                height=lay["logo_h"],
+                mask='auto',
+                preserveAspectRatio=True
+            )
+        except Exception as e:
+            logger.warning(f"ReportLab custom logo overlay error: {e}")
+
+    for ln in lay["lines"]:
+        fn = 'Helvetica-Bold' if ln["bold"] else 'Helvetica'
+        r, g, b = ln["color"]
+        c.setFont(fn, ln["font_size"])
+        c.setFillColor(Color(r, g, b))
+        c.drawString(ax + lay["left_pad"], ay + ln["y_from_card_bot"], ln["text"])
+
+    if appearance_opts.get('show_border', True):
+        c.setFillAlpha(1.0)
+        c.setStrokeAlpha(1.0)
+        c.setStrokeColor(Color(tr, tg, tb))
+        c.setLineWidth(border_w)
+        c.roundRect(ax, ay, aw, ah, r_pt, fill=0, stroke=1)
+
+
+def _extract_area_pdf_box(area, page_meta):
+    """Extract PDF-coordinate (ax, ay, aw, ah) taking page MediaBox origin into account."""
+    offset_x = float(page_meta.mediabox.left if hasattr(page_meta.mediabox, 'left') else page_meta.mediaBox.getLowerLeft_x())
+    offset_y = float(page_meta.mediabox.bottom if hasattr(page_meta.mediabox, 'bottom') else page_meta.mediaBox.getLowerLeft_y())
+    rect = area.get('rect')
+    if rect and len(rect) >= 4:
+        ax = float(rect[0]) + offset_x
+        ay = float(rect[1]) + offset_y
+        aw = float(rect[2] - rect[0])
+        ah = float(rect[3] - rect[1])
+    else:
+        ax = float(area.get('x', 0)) + offset_x
+        ay = float(area.get('y', 0)) + offset_y
+        aw = float(area.get('width', area.get('w', 140)))
+        ah = float(area.get('height', area.get('h', 60)))
+    return ax, ay, max(aw, 16.0), max(ah, 12.0)
+
+
+def _next_unique_sig_field_name(pdf_bytes, prefix="Signature_", start_idx=1):
+    """Generate a non-colliding signature field name across existing embedded/AcroForm fields."""
+    existing_fields = set()
+    try:
+        reader_chk = PdfFileReader(io.BytesIO(pdf_bytes))
+        for s in reader_chk.embedded_signatures:
+            if s.field_name:
+                existing_fields.add(str(s.field_name))
+    except Exception:
+        pass
+    sig_num = max(int(start_idx), 1)
+    while f"{prefix}{sig_num}" in existing_fields:
+        sig_num += 1
+    return f"{prefix}{sig_num}"
+
+
+def render_signature_card_stamp_pdf(aw, ah, cert, reason="", location="", contact="", logo_path=None, appearance_opts=None):
+    """Render an isolated 1-page PDF stamp (aw x ah) with inset shadow so it fits cleanly in /AP /N."""
+    if appearance_opts is None:
+        appearance_opts = {
+            'show_name': True, 'show_org': True, 'show_date': True, 'show_reason': True,
+            'show_address': True, 'show_issuer': False, 'show_tick': True,
+            'show_border': True
+        }
+
+    stamp_w = max(float(aw or 140.0), 16.0)
+    stamp_h = max(float(ah or 60.0), 12.0)
+    min_dim = min(stamp_w, stamp_h)
+    s_scale = min(1.0, max(0.28, min_dim / 85.0))
+    pad_r = min(4.0 * s_scale, stamp_w * 0.08)
+    pad_b = min(5.0 * s_scale, stamp_h * 0.14)
+    card_w = max(stamp_w - pad_r, 12.0)
+    card_h = max(stamp_h - pad_b, 8.0)
+
+    header_title, body_lines = build_signature_stamp_lines(
+        cert, reason=reason, location=location, contact=contact, appearance_opts=appearance_opts
+    )
+    packet = io.BytesIO()
+    c = rl_canvas.Canvas(packet, pagesize=(stamp_w, stamp_h))
+    _draw_reportlab_card_on_canvas(
+        c, 0.0, pad_b, card_w, card_h, header_title, body_lines,
+        logo_path=logo_path, appearance_opts=appearance_opts
+    )
+    c.save()
+    return packet.getvalue()
+
+
+class _InMemoryPdfPageContent(ph_content.PdfContent):
+    """Embed a 1-page in-memory PDF card directly into a PDF signature annotation /AP /N XObject."""
+    def __init__(self, pdf_bytes, page_ix=0):
+        self.pdf_bytes = pdf_bytes
+        self.page_ix = page_ix
+        super().__init__()
+
+    def render(self) -> bytes:
+        import binascii
+        import uuid as _uuid
+        w = self._ensure_writer
+        r = PdfFileReader(io.BytesIO(self.pdf_bytes))
+        xobj = w.import_page_as_xobject(r, page_ix=self.page_ix)
+        resource_name = b'/SigCard' + binascii.hexlify(_uuid.uuid4().bytes)
+        self.resources.xobject[resource_name.decode('ascii')] = xobj
+        x1, y1, x2, y2 = xobj.get_object()['/BBox']
+        self.box = ph_layout.BoxConstraints(
+            width=abs(float(x1) - float(x2)),
+            height=abs(float(y1) - float(y2))
+        )
+        return resource_name + b' Do'
+
+
+def build_pyhanko_stamp_style(aw, ah, cert, reason="", location="", contact="", logo_path=None, appearance_opts=None):
+    """Build a pyHanko StaticStampStyle placing the signature card purely in the widget /AP /N stream."""
+    stamp_pdf = render_signature_card_stamp_pdf(
+        aw, ah, cert, reason=reason, location=location, contact=contact,
+        logo_path=logo_path, appearance_opts=appearance_opts
+    )
+    layout_rule = ph_layout.SimpleBoxLayoutRule(
+        x_align=ph_layout.AxisAlignment.ALIGN_MID,
+        y_align=ph_layout.AxisAlignment.ALIGN_MID,
+        margins=ph_layout.Margins(0, 0, 0, 0),
+        inner_content_scaling=ph_layout.InnerScaling.SHRINK_TO_FIT,
+    )
+    return StaticStampStyle(
+        border_width=0,
+        background=_InMemoryPdfPageContent(stamp_pdf, page_ix=0),
+        background_layout=layout_rule,
+        background_opacity=1.0,
+    )
 
 
 def draw_reportlab_layer(pdf_bytes, areas, cert, reason="", location="", contact="", logo_path=None, appearance_opts=None):
@@ -4143,357 +4417,15 @@ def draw_reportlab_layer(pdf_bytes, areas, cert, reason="", location="", contact
 
 
 
-            offset_x = float(page.mediabox.left if hasattr(page.mediabox, 'left') else page.mediaBox.getLowerLeft_x())
-
-            offset_y = float(page.mediabox.bottom if hasattr(page.mediabox, 'bottom') else page.mediaBox.getLowerLeft_y())
-
-
-
             c = rl_canvas.Canvas(packet, pagesize=(pw, ph))
 
             for area in page_areas:
 
-                rect = area.get('rect')
-
-                if rect and len(rect) >= 4:
-
-                    ax = float(rect[0]) + offset_x
-
-                    ay = float(rect[1]) + offset_y
-
-                    aw = float(rect[2] - rect[0])
-
-                    ah = float(rect[3] - rect[1])
-
-                else:
-
-                    ax = float(area.get('x', 0)) + offset_x
-
-                    ay = float(area.get('y', 0)) + offset_y
-
-                    aw = float(area.get('width', area.get('w', 140)))
-
-                    ah = float(area.get('height', area.get('h', 60)))
-
-
-
-                r_pt = min(max(ah * 0.075, 4.0), 10.0)
-
-                hh = max(min(ah * 0.25, 26.0), 16.0)
-
-
-
-                # Classic Verified Green Theme & Checkmark Badge
-
-                tr, tg, tb = 0.05, 0.44, 0.41
-
-                br, bg, bb = 0.06, 0.72, 0.50
-
-                badge_icon = "CHECK"
-
-
-
-                # 1. 3D Card Soft Drop Shadows (multi-layered diffuse realistic depth)
-
-                for off_x, off_y, alpha in [(4.0, 5.0, 0.04), (2.8, 3.8, 0.07), (1.8, 2.5, 0.11), (0.8, 1.2, 0.16)]:
-
-                    c.setFillColor(Color(0.06, 0.09, 0.16, alpha=alpha))
-
-                    c.roundRect(ax + off_x, ay - off_y, aw, ah, r_pt, fill=1, stroke=0)
-
-
-
-                # 2. Card White Body Background
-
-                c.setFillColor(Color(1, 1, 1))
-
-                c.setStrokeColor(Color(tr, tg, tb))
-
-                c.setLineWidth(1.6)
-
-                c.roundRect(ax, ay, aw, ah, r_pt, fill=1, stroke=1 if appearance_opts.get('show_border', True) else 0)
-
-
-
-                # 3. Header Banner (top rounded corners, square bottom)
-
-                c.setFillColor(Color(tr, tg, tb))
-
-                c.roundRect(ax, ay + ah - hh, aw, hh, r_pt, fill=1, stroke=0)
-
-                c.rect(ax, ay + ah - hh, aw, r_pt, fill=1, stroke=0)
-
-
-
-                # 3D Highlight Sheen across top of header (subtle glass reflection)
-
-                c.setFillColor(Color(1, 1, 1, alpha=0.14))
-
-                c.rect(ax + r_pt * 0.5, ay + ah - hh * 0.38, aw - r_pt, hh * 0.38 - 1.2, fill=1, stroke=0)
-
-
-
-                # 4. Circular Badge + Icon (Check ✓, Question ?, or Cross ✗)
-
-                badge_r = min(hh * 0.28, 6.5)
-
-                badge_cx = ax + max(aw * 0.04, 8.0) + badge_r
-
-                badge_cy = ay + ah - hh * 0.5
-
-                c.setFillColor(Color(br, bg, bb))
-
-                c.circle(badge_cx, badge_cy, badge_r, fill=1, stroke=0)
-
-
-
-                c.setStrokeColor(Color(1, 1, 1))
-
-                c.setFillColor(Color(1, 1, 1))
-
-                c.setLineWidth(max(1.4, badge_r * 0.26))
-
-                c.setLineJoin(1)
-
-                c.setLineCap(1)
-
-
-
-                if badge_icon == "CHECK":
-
-                    p = c.beginPath()
-
-                    p.moveTo(badge_cx - badge_r * 0.46, badge_cy - badge_r * 0.02)
-
-                    p.lineTo(badge_cx - badge_r * 0.10, badge_cy - badge_r * 0.40)
-
-                    p.lineTo(badge_cx + badge_r * 0.50, badge_cy + badge_r * 0.42)
-
-                    c.drawPath(p, 1, 0)
-
-                elif badge_icon == "X":
-
-                    d = badge_r * 0.44
-
-                    c.line(badge_cx - d, badge_cy - d, badge_cx + d, badge_cy + d)
-
-                    c.line(badge_cx - d, badge_cy + d, badge_cx + d, badge_cy - d)
-
-                elif badge_icon == "?":
-
-                    q_sz = max(badge_r * 1.55, 6.0)
-
-                    c.setFont('Helvetica-Bold', q_sz)
-
-                    c.drawString(badge_cx - q_sz * 0.26, badge_cy - q_sz * 0.34, "?")
-
-
-
-                # Header Title Text (Bold White)
-
-                header_f = max(min(hh * 0.44, 9.5), 5.5)
-
-                c.setFont('Helvetica-Bold', header_f)
-
-                c.setFillColor(Color(1, 1, 1))
-
-                c.drawString(badge_cx + badge_r + 8, ay + ah - hh * 0.5 - header_f * 0.32, header_title)
-
-
-
-                # 5. Background Watermarks in Card Body
-
-                body_h = max(ah - hh, 10.0)
-
-
-
-                # Watermark 1: Checkmark, Cross, or Question Mark on right side
-
-                if appearance_opts.get('show_tick', True):
-
-                    tick_cx = ax + aw * 0.74
-
-                    tick_cy = ay + body_h * 0.48
-
-                    ts = min(aw * 0.22, body_h * 0.44)
-
-                    c.setStrokeColor(Color(tr, tg, tb, alpha=0.18))
-
-                    c.setLineWidth(max(5.5, ts * 0.24))
-
-                    c.setLineJoin(1)
-
-                    c.setLineCap(1)
-
-                    if badge_icon == "CHECK":
-
-                        w_p = c.beginPath()
-
-                        w_p.moveTo(tick_cx - ts, tick_cy)
-
-                        w_p.lineTo(tick_cx - ts * 0.20, tick_cy - ts * 0.65)
-
-                        w_p.lineTo(tick_cx + ts * 0.85, tick_cy + ts * 0.75)
-
-                        c.drawPath(w_p, 1, 0)
-
-                    elif badge_icon == "X":
-
-                        xd = ts * 0.75
-
-                        c.line(tick_cx - xd, tick_cy - xd, tick_cx + xd, tick_cy + xd)
-
-                        c.line(tick_cx - xd, tick_cy + xd, tick_cx + xd, tick_cy - xd)
-
-                    elif badge_icon == "?":
-
-                        qf = max(ts * 1.8, 18.0)
-
-                        c.setFont('Helvetica-Bold', qf)
-
-                        c.setFillColor(Color(tr, tg, tb, alpha=0.18))
-
-                        c.drawString(tick_cx - qf * 0.25, tick_cy - qf * 0.34, "?")
-
-
-
-                # Watermark 2: Subtle 'DIGITALLY SIGNED' text in bottom-right corner
-
-                wm_text = 'DIGITALLY SIGNED'
-
-                wm_f = max(min(body_h * 0.19, aw * 0.07, 13.0), 5.5)
-
-                c.setFont('Helvetica-Bold', wm_f)
-
-                c.setFillColor(Color(tr, tg, tb, alpha=0.12))
-
-                wm_w = c.stringWidth(wm_text, 'Helvetica-Bold', wm_f)
-
-                if wm_w < aw * 0.68:
-
-                    c.drawString(ax + aw - wm_w - 12, ay + 6, wm_text)
-
-
-
-                # 6. Left Custom Logo (if configured and exists)
-
-                has_logo = False
-
-                logo_w = 0.0
-
-                eff_logo = logo_path if (logo_path and os.path.exists(logo_path)) else None
-
-                if eff_logo:
-
-                    try:
-
-                        from PIL import Image as PIL_Image
-
-                        try:
-
-                            im_w, im_h = PIL_Image.open(eff_logo).size
-
-                            aspect = im_w / float(im_h)
-
-                        except Exception:
-
-                            aspect = 1.0
-
-                        target_h = body_h * 0.82
-
-                        target_w = min(target_h * aspect, aw * 0.28)
-
-                        target_h = target_w / aspect
-
-                        logo_w = target_w
-
-                        logo_x = ax + 10
-
-                        logo_y = ay + (body_h - target_h) / 2
-
-                        # Reset graphics state opacity to 1.0 to eliminate alpha leak from watermark
-
-                        c.setFillAlpha(1.0)
-
-                        c.setStrokeAlpha(1.0)
-
-                        c.setFillColor(Color(1, 1, 1))
-
-                        c.drawImage(eff_logo, logo_x, logo_y, width=target_w, height=target_h, mask='auto', preserveAspectRatio=True)
-
-                        has_logo = True
-
-                    except Exception as e:
-
-                        logger.warning(f"ReportLab custom logo overlay error: {e}")
-
-
-
-                # 7. Body Text Typography (Dynamic Scaling & Strict Anti-Overlap)
-
-                left_pad = (logo_w + 16) if has_logo else 12
-
-                right_pad = 8
-
-                avail_w = max(aw - left_pad - right_pad, 20.0)
-
-                body_avail_h = max(body_h - 10, 10.0)
-
-
-
-                n = len(body_lines)
-
-                spacing = body_avail_h / max(n, 1)
-
-                base_f = min(max(spacing * 0.72, 2.5), 10.5)
-
-                cur_y = ay + body_h - 4 - base_f * 0.88
-
-
-
-                for idx, (txt, is_b, (r, g, b)) in enumerate(body_lines):
-
-                    f_size = min(base_f * (1.12 if idx == 0 else (1.02 if is_b else 0.95)), spacing * 0.88)
-
-                    fn = 'Helvetica-Bold' if is_b else 'Helvetica'
-
-                    w_t = c.stringWidth(txt, fn, f_size)
-
-                    if w_t > (avail_w * 0.92) and f_size > 2.5:
-
-                        f_size = max(f_size * (avail_w * 0.92 / w_t), 2.5)
-
-                        w_t = c.stringWidth(txt, fn, f_size)
-
-                    render_txt = txt
-
-                    while len(render_txt) > 4 and c.stringWidth(render_txt, fn, f_size) > avail_w:
-
-                        render_txt = render_txt[:-4] + "..."
-
-                    c.setFont(fn, f_size)
-
-                    c.setFillColor(Color(r, g, b))
-
-                    c.drawString(ax + left_pad, cur_y, render_txt)
-
-                    cur_y -= spacing
-
-
-
-                # 8. Crisp Outer Border Stroke
-
-                if appearance_opts.get('show_border', True):
-
-                    c.setFillAlpha(1.0)
-
-                    c.setStrokeAlpha(1.0)
-
-                    c.setStrokeColor(Color(tr, tg, tb))
-
-                    c.setLineWidth(1.6)
-
-                    c.roundRect(ax, ay, aw, ah, r_pt, fill=0, stroke=1)
+                ax, ay, aw, ah = _extract_area_pdf_box(area, page)
+                _draw_reportlab_card_on_canvas(
+                    c, ax, ay, aw, ah, header_title, body_lines,
+                    logo_path=logo_path, appearance_opts=appearance_opts
+                )
 
 
 
@@ -4995,13 +4927,13 @@ class SoftwareUpdateManager:
 
         def download_linux_pkg():
             dlg.destroy()
-            webbrowser.open("https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Linux.tar.gz")
+            webbrowser.open("https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Linux.deb")
 
         def open_portal():
             dlg.destroy()
             webbrowser.open("https://a-b-infotech.github.io/signer/")
 
-        ttk.Button(btn_bar, text="📥 Download Linux Package (.tar.gz)", style="Primary3D.TButton", command=download_linux_pkg).pack(side=tk.LEFT, ipady=4, expand=True, fill=tk.X, padx=(0, 4))
+        ttk.Button(btn_bar, text="📥 Download Linux Installer (.deb)", style="Primary3D.TButton", command=download_linux_pkg).pack(side=tk.LEFT, ipady=4, expand=True, fill=tk.X, padx=(0, 4))
         ttk.Button(btn_bar, text="🌐 Visit Download Portal", style="Tool3D.TButton", command=open_portal).pack(side=tk.LEFT, ipady=4, padx=(0, 4))
         ttk.Button(btn_bar, text="Remind Me Later", style="Tool3D.TButton", command=dlg.destroy).pack(side=tk.RIGHT, ipady=4)
 
@@ -5536,48 +5468,46 @@ def sign_pdf():
         signer._key_handle = priv_key
         signer._py_cert_parsed = cert_parsed
 
-        visual_pdf_data = draw_reportlab_layer(
-            pdf_data, signature_areas, cert_parsed,
-            reason=reason_val, location=location_val,
-            logo_path=temp_logo_path
-        )
+        working_pdf_data = pdf_data
         # In Web Demo / 4-Day Trial mode without active license, apply small demo watermark on every page
         if is_demo:
-            visual_pdf_data = apply_demo_watermark(visual_pdf_data, text="ABINFO SIGN DEMO")
-        current_io = io.BytesIO(visual_pdf_data)
+            working_pdf_data = apply_demo_watermark(working_pdf_data, text="ABINFO SIGN DEMO")
+        current_io = io.BytesIO(working_pdf_data)
 
-        base_reader = PdfReader(io.BytesIO(pdf_data))
+        base_reader = PdfReader(io.BytesIO(working_pdf_data))
         tst_client = HTTPTimeStamper(TSA_URL)
 
         for idx, area in enumerate(signature_areas):
-            field_name = f"WebSignature_{idx+1}"
             p_idx = area['page']
             page_meta = base_reader.pages[p_idx]
+            x1, y1, aw, ah = _extract_area_pdf_box(area, page_meta)
+            x2 = x1 + aw
+            y2 = y1 + ah
 
-            offset_x = float(page_meta.mediabox.left if hasattr(page_meta.mediabox, 'left') else page_meta.mediaBox.getLowerLeft_x())
-            offset_y = float(page_meta.mediabox.bottom if hasattr(page_meta.mediabox, 'bottom') else page_meta.mediaBox.getLowerLeft_y())
-
-            x1, y1 = int(area['x'] + offset_x), int(area['y'] + offset_y)
-            x2, y2 = int(area['x'] + area['width'] + offset_x), int(area['y'] + area['height'] + offset_y)
+            field_name = _next_unique_sig_field_name(current_io.getvalue(), prefix="WebSignature_", start_idx=idx + 1)
+            field_spec = SigFieldSpec(sig_field_name=field_name, box=(x1, y1, x2, y2), on_page=p_idx)
+            card_stamp = build_pyhanko_stamp_style(
+                aw, ah, cert_parsed, reason=reason_val, location=location_val,
+                logo_path=temp_logo_path
+            )
 
             writer = IncrementalPdfFileWriter(current_io)
             sanitize_acroform_field_names(writer)
-            append_signature_field(writer, SigFieldSpec(field_name, box=(x1, y1, x2, y2), on_page=p_idx))
 
-            tmp_io = io.BytesIO(); writer.write(tmp_io); tmp_io.seek(0)
-            final_writer = IncrementalPdfFileWriter(tmp_io)
-            sanitize_acroform_field_names(final_writer)
-
-            empty_stamp = StaticStampStyle(border_width=0, background=None)
             pdf_signer = signers.PdfSigner(
-                signature_meta=signers.PdfSignatureMetadata(field_name=field_name),
-                signer=signer, 
+                signature_meta=signers.PdfSignatureMetadata(
+                    field_name=field_name,
+                    reason=reason_val or None,
+                    location=location_val or None,
+                ),
+                signer=signer,
                 timestamper=tst_client,
-                stamp_style=empty_stamp
+                stamp_style=card_stamp,
+                new_field_spec=field_spec,
             )
 
             signed_out = io.BytesIO()
-            pdf_signer.sign_pdf(final_writer, in_place=False, output=signed_out)
+            pdf_signer.sign_pdf(writer, in_place=False, output=signed_out)
             signed_out.seek(0)
             current_io = signed_out
 
@@ -5942,8 +5872,17 @@ class EmbeddedPdfViewer(tk.Frame):
                     x2, y2 = box['c_x2'], box['c_y2']
 
                     self.canvas.create_rectangle(x1, y1, x2, y2, outline="#10B981", width=2, fill="#ECFDF5", stipple="gray25")
-
-                    self.canvas.create_text(x1 + 6, y1 + 6, anchor=tk.NW, text=f"✓ Signature Box #{idx+1}", fill="#065F46", font=get_sys_font(8, "bold"))
+                    box_w = max(x2 - x1, 1.0)
+                    box_h = max(y2 - y1, 1.0)
+                    lbl_txt = f"✓ Signature Box #{idx+1}" if box_w >= 120 else (f"✓ Sign #{idx+1}" if box_w >= 62 else f"✓ #{idx+1}")
+                    lbl_sz = max(5, min(8, int(box_h * 0.28), int(box_w / max(len(lbl_txt) * 0.65, 1.0))))
+                    pad_x = min(6, max(2, box_w * 0.06))
+                    pad_y = min(6, max(2, box_h * 0.12))
+                    self.canvas.create_text(
+                        x1 + pad_x, y1 + pad_y, anchor=tk.NW, text=lbl_txt,
+                        fill="#065F46", font=get_sys_font(lbl_sz, "bold"),
+                        width=max(int(box_w - pad_x * 2), 10)
+                    )
 
         except Exception as e:
 
@@ -15677,8 +15616,11 @@ class VisualPdfSignerApp:
                         'show_border': self.show_border_var.get(),
                     }
 
-                    visual_pdf = draw_reportlab_layer(pdf_data, areas, cert_parsed, reason, location, contact, logo_path=custom_logo, appearance_opts=appearance_opts)
-                    self._pyhanko_sign_incremental(visual_pdf, out_p, signer, areas, tsa)
+                    self._pyhanko_sign_incremental(
+                        pdf_data, out_p, signer, areas, tsa,
+                        cert_parsed=cert_parsed, reason=reason, location=location,
+                        contact=contact, logo_path=custom_logo, appearance_opts=appearance_opts
+                    )
                 finally:
                     try: session.close()
                     except Exception: pass
@@ -15709,9 +15651,11 @@ class VisualPdfSignerApp:
 
 
 
-                visual_pdf = draw_reportlab_layer(pdf_data, areas, cert_parsed, reason, location, contact, logo_path=custom_logo, appearance_opts=appearance_opts)
-
-                self._pyhanko_sign_incremental(visual_pdf, out_p, signer, areas, tsa)
+                self._pyhanko_sign_incremental(
+                    pdf_data, out_p, signer, areas, tsa,
+                    cert_parsed=cert_parsed, reason=reason, location=location,
+                    contact=contact, logo_path=custom_logo, appearance_opts=appearance_opts
+                )
 
 
 
@@ -15757,11 +15701,11 @@ class VisualPdfSignerApp:
 
 
 
-    def _pyhanko_sign_incremental(self, visual_pdf_data, out_path, signer, areas, tsa_url):
+    def _pyhanko_sign_incremental(self, pdf_data, out_path, signer, areas, tsa_url, cert_parsed=None, reason="", location="", contact="", logo_path=None, appearance_opts=None):
 
-        current_io = io.BytesIO(visual_pdf_data)
+        current_io = io.BytesIO(pdf_data)
 
-        base_reader = PdfReader(io.BytesIO(visual_pdf_data))
+        base_reader = PdfReader(io.BytesIO(pdf_data))
 
         tst = HTTPTimeStamper(tsa_url) if tsa_url else None
 
@@ -15773,49 +15717,11 @@ class VisualPdfSignerApp:
 
             page_meta = base_reader.pages[p_idx]
 
-            offset_x = float(page_meta.mediabox.left if hasattr(page_meta.mediabox, 'left') else page_meta.mediaBox.getLowerLeft_x())
+            x1, y1, aw, ah = _extract_area_pdf_box(area, page_meta)
+            x2 = x1 + aw
+            y2 = y1 + ah
 
-            offset_y = float(page_meta.mediabox.bottom if hasattr(page_meta.mediabox, 'bottom') else page_meta.mediaBox.getLowerLeft_y())
-
-
-
-            x1 = int(area['x'] + offset_x)
-
-            y1 = int(area['y'] + offset_y)
-
-            x2 = int(area['x'] + area['width'] + offset_x)
-
-            y2 = int(area['y'] + area['height'] + offset_y)
-
-
-
-            existing_fields = set()
-
-            try:
-
-                reader_chk = PdfFileReader(io.BytesIO(current_io.getvalue()))
-
-                for s in reader_chk.embedded_signatures:
-
-                    if s.field_name:
-
-                        existing_fields.add(str(s.field_name))
-
-            except Exception:
-
-                pass
-
-
-
-            sig_num = idx + 1
-
-            while f"Signature_{sig_num}" in existing_fields:
-
-                sig_num += 1
-
-            field_name = f"Signature_{sig_num}"
-
-
+            field_name = _next_unique_sig_field_name(current_io.getvalue(), prefix="Signature_", start_idx=idx + 1)
 
             field_spec = SigFieldSpec(sig_field_name=field_name, box=(x1, y1, x2, y2), on_page=p_idx)
 
@@ -15823,17 +15729,28 @@ class VisualPdfSignerApp:
 
             sanitize_acroform_field_names(w)
 
-            empty_stamp = StaticStampStyle(border_width=0, background=None)
+            if cert_parsed is not None:
+                stamp_style = build_pyhanko_stamp_style(
+                    aw, ah, cert_parsed, reason=reason, location=location,
+                    contact=contact, logo_path=logo_path, appearance_opts=appearance_opts
+                )
+            else:
+                stamp_style = StaticStampStyle(border_width=0, background=None)
 
             pdf_signer = signers.PdfSigner(
 
-                signature_meta=signers.PdfSignatureMetadata(field_name=field_name),
+                signature_meta=signers.PdfSignatureMetadata(
+                    field_name=field_name,
+                    reason=reason or None,
+                    location=location or None,
+                    contact_info=contact or None,
+                ),
 
                 signer=signer,
 
                 timestamper=tst,
 
-                stamp_style=empty_stamp,
+                stamp_style=stamp_style,
 
                 new_field_spec=field_spec
 
@@ -16005,15 +15922,11 @@ class VisualPdfSignerApp:
 
 
 
-                            visual_pdf = draw_reportlab_layer(
-
-                                pdf_data, file_areas, cert_parsed, reason, location, contact,
-
-                                logo_path=custom_logo, appearance_opts=appearance_opts
-
+                            self._pyhanko_sign_incremental(
+                                pdf_data, out_p, signer, file_areas, tsa,
+                                cert_parsed=cert_parsed, reason=reason, location=location,
+                                contact=contact, logo_path=custom_logo, appearance_opts=appearance_opts
                             )
-
-                            self._pyhanko_sign_incremental(visual_pdf, out_p, signer, file_areas, tsa)
 
 
 
