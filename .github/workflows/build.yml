@@ -194,8 +194,8 @@ jobs:
           Architecture: amd64
           Maintainer: A B INFOTECH <sales@a-b-infotech.in>
           Homepage: https://a-b-infotech.github.io/signer/
-          Depends: pcscd, libpcsclite1, libccid, opensc, opensc-pkcs11 | opensc, p11-kit, openssl, libnss3-tools, usbutils
-          Recommends: libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1
+          Depends: libc6
+          Recommends: pcscd, libpcsclite1, libccid, opensc, opensc-pkcs11 | opensc, p11-kit, openssl, libnss3-tools, usbutils, libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1
           Description: A B INFOTECH Signer Offline PDF & USB Token Suite
            Offline digital PDF signing with USB hardware token (PKCS#11), PFX,
            batch signing, mask maker, and local HTTP integration API.
@@ -208,11 +208,13 @@ jobs:
           rm -f /etc/ld.so.conf.d/abinfo-signer.conf 2>/dev/null || true
           ldconfig 2>/dev/null || true
 
-          if command -v systemctl >/dev/null 2>&1; then
+          if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl enable --now pcscd.socket 2>/dev/null || true
             systemctl enable --now pcscd.service 2>/dev/null || systemctl restart pcscd 2>/dev/null || true
           elif command -v service >/dev/null 2>&1; then
             service pcscd start 2>/dev/null || true
+          elif [ -x /etc/init.d/pcscd ]; then
+            /etc/init.d/pcscd start >/dev/null 2>&1 || true
           fi
 
           if [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
@@ -237,6 +239,9 @@ jobs:
           if [ -z "$TARGET_USER" ] && command -v loginctl >/dev/null 2>&1; then
             TARGET_USER="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "root" && $3 != "" {print $3; exit}')"
           fi
+          if [ -z "$TARGET_USER" ] && command -v who >/dev/null 2>&1; then
+            TARGET_USER="$(who 2>/dev/null | awk '$1 != "root" && $1 != "" {print $1; exit}')"
+          fi
           if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
             TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || echo "$TARGET_USER")"
             USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
@@ -258,7 +263,11 @@ jobs:
             done
             DBUS_ARG=""
             [ -S "$USER_RUNTIME_DIR/bus" ] && DBUS_ARG="DBUS_SESSION_BUS_ADDRESS=unix:path=$USER_RUNTIME_DIR/bus"
-            su -s /bin/bash "$TARGET_USER" -c "nohup env HOME='$USER_HOME' XDG_RUNTIME_DIR='$USER_RUNTIME_DIR' DISPLAY='$DETECTED_DISPLAY' XAUTHORITY='$USER_HOME/.Xauthority' $DBUS_ARG '$APP_DIR/Abinfo_Signer_Offline' --background >/dev/null 2>&1 &" || true
+            if command -v setsid >/dev/null 2>&1; then
+              su -s /bin/bash "$TARGET_USER" -c "setsid env HOME='$USER_HOME' XDG_RUNTIME_DIR='$USER_RUNTIME_DIR' DISPLAY='$DETECTED_DISPLAY' XAUTHORITY='$USER_HOME/.Xauthority' $DBUS_ARG '$APP_DIR/Abinfo_Signer_Offline' --background </dev/null >/dev/null 2>&1 &" || true
+            else
+              su -s /bin/bash "$TARGET_USER" -c "nohup env HOME='$USER_HOME' XDG_RUNTIME_DIR='$USER_RUNTIME_DIR' DISPLAY='$DETECTED_DISPLAY' XAUTHORITY='$USER_HOME/.Xauthority' $DBUS_ARG '$APP_DIR/Abinfo_Signer_Offline' --background </dev/null >/dev/null 2>&1 &" || true
+            fi
           fi
           exit 0
           EOF
@@ -314,16 +323,45 @@ jobs:
             brew install opensc 2>/dev/null || true
             OPENSC_PREFIX="$(brew --prefix opensc 2>/dev/null || true)"
             if [ -n "$OPENSC_PREFIX" ] && [ -f "$OPENSC_PREFIX/lib/opensc-pkcs11.so" ]; then
-              cp -fL "$OPENSC_PREFIX/lib/opensc-pkcs11.so" "$APP_BUNDLE/Contents/MacOS/drivers/macos/" || true
+              cp -fL "$OPENSC_PREFIX/lib/opensc-pkcs11.so" "$APP_BUNDLE/Contents/MacOS/drivers/macos/opensc-pkcs11.so" || true
+              # Copy non-system Homebrew dylibs referenced by opensc-pkcs11.so so it loads standalone without brew installed
+              DRV_DIR="$APP_BUNDLE/Contents/MacOS/drivers/macos"
+              python3 - "$DRV_DIR" <<'PYEOF'
+          import os, shutil, subprocess, sys
+          drv_dir = sys.argv[1]
+          target = os.path.join(drv_dir, "opensc-pkcs11.so")
+          if os.path.exists(target):
+              os.chmod(target, 0o755)
+              queue = [target]
+              seen = set()
+              while queue:
+                  cur = queue.pop(0)
+                  if cur in seen:
+                      continue
+                  seen.add(cur)
+                  out = subprocess.check_output(["otool", "-L", cur], text=True)
+                  for line in out.splitlines()[1:]:
+                      dep = line.strip().split(" (")[0]
+                      if dep.startswith(("/opt/homebrew/", "/usr/local/")) and os.path.exists(dep):
+                          bname = os.path.basename(dep)
+                          dst = os.path.join(drv_dir, bname)
+                          if not os.path.exists(dst):
+                              shutil.copy2(os.path.realpath(dep), dst)
+                              os.chmod(dst, 0o755)
+                              queue.append(dst)
+                          subprocess.run(["install_name_tool", "-change", dep, f"@loader_path/{bname}", cur], check=False)
+          PYEOF
             fi
           fi
           xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-          codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
+          find "$APP_BUNDLE/Contents/MacOS/drivers/macos" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} \; 2>/dev/null || true
+          codesign --force --deep --sign - "$APP_BUNDLE"
 
           DMG_STAGE="dist/dmg_stage"
           rm -rf "$DMG_STAGE"
           mkdir -p "$DMG_STAGE"
-          cp -R "$APP_BUNDLE" "$DMG_STAGE/Abinfo_Signer_Offline.app"
+          ditto "$APP_BUNDLE" "$DMG_STAGE/Abinfo_Signer_Offline.app"
+          codesign --verify --deep --strict "$DMG_STAGE/Abinfo_Signer_Offline.app"
           ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create -volname "A B INFOTECH Signer" -srcfolder "$DMG_STAGE" -ov -format UDZO dist/Abinfo_Signer_macOS.dmg
 

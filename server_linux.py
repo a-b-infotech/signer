@@ -10595,7 +10595,7 @@ class TokenDriverShortcutsDialog:
     def _check_linux_readers(self):
         report = [
             "=== PC/SC Daemon Status (pcscd) ===",
-            self._run_diag_cmd("systemctl is-active pcscd || pgrep -a pcscd || echo 'pcscd not detected'").strip(),
+            self._run_diag_cmd("(systemctl is-active pcscd 2>/dev/null || service pcscd status 2>/dev/null || pgrep -a pcscd || echo 'pcscd not detected')").strip(),
             "\n=== OpenSC Smart Card Readers ===",
             self._run_diag_cmd("opensc-tool --list-readers 2>&1 || echo 'opensc-tool not installed'").strip(),
             "\n=== USB Devices (lsusb) ===",
@@ -10605,15 +10605,18 @@ class TokenDriverShortcutsDialog:
 
     def _restart_pcscd(self):
         try:
-            res = subprocess.run(["pkexec", "systemctl", "restart", "pcscd"], capture_output=True, text=True, timeout=20)
+            res = subprocess.run(
+                ["pkexec", "sh", "-c", "systemctl restart pcscd 2>/dev/null || service pcscd restart 2>/dev/null || /etc/init.d/pcscd restart"],
+                capture_output=True, text=True, timeout=20
+            )
             if res.returncode == 0:
                 messagebox.showinfo("Success", "PC/SC Smart Card Daemon (pcscd) restarted successfully!", parent=self.dialog)
             else:
-                messagebox.showwarning("Notice", f"Run in terminal: sudo systemctl restart pcscd\n\n{res.stderr}", parent=self.dialog)
+                messagebox.showwarning("Notice", f"Run in terminal: sudo service pcscd restart\n\n{res.stderr}", parent=self.dialog)
             if self.main_app:
                 self.main_app.load_token_certificates()
         except Exception as e:
-            messagebox.showerror("Error", f"Run 'sudo systemctl restart pcscd' in terminal.\nDetails: {e}", parent=self.dialog)
+            messagebox.showerror("Error", f"Run 'sudo service pcscd restart' in terminal.\nDetails: {e}", parent=self.dialog)
 
     def _open_drivers_folder(self):
         for d in ["/opt/abinfo-signer/drivers/linux", os.path.join(INSTALL_DIR, "drivers", "linux"), APP_DIR]:
@@ -11412,7 +11415,7 @@ class SettingsDialog:
 
     def _check_linux_readers(self):
         try:
-            pcscd = subprocess.run("systemctl is-active pcscd || pgrep -a pcscd || echo 'pcscd inactive'", shell=True, capture_output=True, text=True, timeout=5)
+            pcscd = subprocess.run("(systemctl is-active pcscd 2>/dev/null || service pcscd status 2>/dev/null || pgrep -a pcscd || echo 'pcscd inactive')", shell=True, capture_output=True, text=True, timeout=5)
             readers = subprocess.run("opensc-tool --list-readers 2>&1 || echo 'opensc-tool not installed'", shell=True, capture_output=True, text=True, timeout=5)
             usb = subprocess.run("lsusb 2>&1 | head -n 20", shell=True, capture_output=True, text=True, timeout=5)
             msg = f"pcscd: {pcscd.stdout.strip()}\n\nReaders:\n{readers.stdout.strip()}\n\nUSB Devices:\n{usb.stdout.strip()}"
@@ -11422,11 +11425,14 @@ class SettingsDialog:
 
     def _restart_pcscd(self):
         try:
-            res = subprocess.run(["pkexec", "systemctl", "restart", "pcscd"], capture_output=True, text=True, timeout=20)
+            res = subprocess.run(
+                ["pkexec", "sh", "-c", "systemctl restart pcscd 2>/dev/null || service pcscd restart 2>/dev/null || /etc/init.d/pcscd restart"],
+                capture_output=True, text=True, timeout=20
+            )
             if res.returncode == 0:
                 messagebox.showinfo("Success", "pcscd restarted successfully!", parent=self.dialog)
             else:
-                messagebox.showwarning("Notice", f"Run in terminal: sudo systemctl restart pcscd\n{res.stderr}", parent=self.dialog)
+                messagebox.showwarning("Notice", f"Run in terminal: sudo service pcscd restart\n{res.stderr}", parent=self.dialog)
             if self.main_app:
                 self.main_app.load_token_certificates()
         except Exception as e:
