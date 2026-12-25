@@ -191,7 +191,7 @@ jobs:
 
           cp dist/Abinfo_Signer_Offline "$STAGE/opt/abinfo-signer/Abinfo_Signer_Offline"
           chmod 755 "$STAGE/opt/abinfo-signer/Abinfo_Signer_Offline"
-          cp ab_infotech_ca_cert.p7b version.json "$STAGE/opt/abinfo-signer/" || true
+          cp version.json "$STAGE/opt/abinfo-signer/" || true
           cp app_icon.png "$STAGE/opt/abinfo-signer/icon.png"
           for so_f in drivers/linux/*.so; do
             [ -f "$so_f" ] || continue
@@ -268,34 +268,6 @@ jobs:
             /etc/init.d/pcscd start >/dev/null 2>&1 || true
           fi
 
-          CERT_SRC=""
-          [ -f "$APP_DIR/ab_infotech_ca_cert.p7b" ] && CERT_SRC="$APP_DIR/ab_infotech_ca_cert.p7b"
-          [ -z "$CERT_SRC" ] && [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ] && CERT_SRC="$APP_DIR/ab_infotech_ca_cert.cer"
-          TMP_CERT_DIR="$(mktemp -d /tmp/abinfo_ca_XXXXXX 2>/dev/null || echo /tmp/abinfo_ca)"
-          mkdir -p "$TMP_CERT_DIR"
-          if [ -n "$CERT_SRC" ]; then
-            PEM_ALL="$TMP_CERT_DIR/all_certs.pem"
-            if [[ "$CERT_SRC" == *.p7b ]] && command -v openssl >/dev/null 2>&1; then
-              openssl pkcs7 -inform DER -in "$CERT_SRC" -print_certs -out "$PEM_ALL" 2>/dev/null || \
-                openssl pkcs7 -inform PEM -in "$CERT_SRC" -print_certs -out "$PEM_ALL" 2>/dev/null || true
-            elif grep -q "BEGIN CERTIFICATE" "$CERT_SRC" 2>/dev/null; then
-              cp -f "$CERT_SRC" "$PEM_ALL"
-            elif command -v openssl >/dev/null 2>&1; then
-              openssl x509 -inform DER -in "$CERT_SRC" -out "$PEM_ALL" 2>/dev/null || true
-            fi
-            if [ -s "$PEM_ALL" ]; then
-              awk -v outdir="$TMP_CERT_DIR" '
-                /-----BEGIN CERTIFICATE-----/{in_c=1; n++; fn=sprintf("%s/ab_infotech_ca_cert_%d.crt", outdir, n)}
-                in_c{print > fn}
-                /-----END CERTIFICATE-----/{in_c=0; close(fn)}
-              ' "$PEM_ALL"
-            fi
-            if [ -d "/usr/local/share/ca-certificates" ]; then
-              cp -f "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt /usr/local/share/ca-certificates/ 2>/dev/null || true
-              update-ca-certificates >/dev/null 2>&1 || true
-            fi
-          fi
-
           update-desktop-database /usr/share/applications 2>/dev/null || true
 
           TARGET_USER="${SUDO_USER:-}"
@@ -311,14 +283,6 @@ jobs:
             if [ -d "$USER_HOME/.abinfotech_signer" ]; then
               chown -R "${TARGET_USER}:${TARGET_GROUP}" "$USER_HOME/.abinfotech_signer" 2>/dev/null || true
               chmod -R u+rwX "$USER_HOME/.abinfotech_signer" 2>/dev/null || true
-            fi
-            if command -v certutil >/dev/null 2>&1 && [ -d "$USER_HOME/.pki/nssdb" ]; then
-              idx=0
-              for crt_f in "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt; do
-                [ -f "$crt_f" ] || continue
-                idx=$((idx + 1))
-                su -s /bin/bash "$TARGET_USER" -c "certutil -d sql:$USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA_${idx}' -i '$crt_f'" 2>/dev/null || true
-              done
             fi
             TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || echo 1000)"
             USER_RUNTIME_DIR="/run/user/${TARGET_UID}"
@@ -337,7 +301,6 @@ jobs:
               su -s /bin/bash "$TARGET_USER" -c "nohup env HOME='$USER_HOME' XDG_RUNTIME_DIR='$USER_RUNTIME_DIR' DISPLAY='$DETECTED_DISPLAY' XAUTHORITY='$USER_HOME/.Xauthority' $DBUS_ARG '$APP_DIR/Abinfo_Signer_Offline' --background </dev/null >/dev/null 2>&1 &" || true
             fi
           fi
-          rm -rf "$TMP_CERT_DIR"
           exit 0
           EOF
           chmod 755 "$STAGE/DEBIAN/postinst"
@@ -353,8 +316,6 @@ jobs:
           #!/bin/bash
           if [ "$1" = "purge" ]; then
             rm -rf /opt/abinfo-signer
-            rm -f /usr/local/share/ca-certificates/ab_infotech_ca_cert*.crt
-            update-ca-certificates >/dev/null 2>&1 || true
           fi
           exit 0
           EOF
@@ -381,9 +342,9 @@ jobs:
           ./dist/Abinfo_Signer_Offline.app/Contents/MacOS/Abinfo_Signer_Offline --smoke-test
           APP_BUNDLE="dist/Abinfo_Signer_Offline.app"
           mkdir -p "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/MacOS/drivers/macos"
-          cp ab_infotech_ca_cert.p7b version.json "$APP_BUNDLE/Contents/Resources/" || true
+          cp version.json "$APP_BUNDLE/Contents/Resources/" || true
           cp app_icon.png "$APP_BUNDLE/Contents/Resources/icon.png" || true
-          cp ab_infotech_ca_cert.p7b version.json "$APP_BUNDLE/Contents/MacOS/" || true
+          cp version.json "$APP_BUNDLE/Contents/MacOS/" || true
           for drv in drivers/macos/*.dylib drivers/macos/opensc-pkcs11.so; do
             [ -f "$drv" ] || continue
             [ "$(wc -c < "$drv")" -ge 40960 ] && cp -f "$drv" "$APP_BUNDLE/Contents/MacOS/drivers/macos/" || true

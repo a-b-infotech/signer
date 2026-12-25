@@ -50,9 +50,6 @@ Source: "app_icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "app_icon.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "version.json"; DestDir: "{app}"; Flags: ignoreversion
 
-; Certificate bundle to be installed (contains both Root CA and Sub-CA; deletes itself automatically after installation)
-Source: "ab_infotech_ca_cert.p7b"; DestDir: "{tmp}"; Flags: deleteafterinstall
-
 ; Token Driver Libraries - Windows DLLs only (no .so, no .dylib, no android)
 Source: "drivers\windows\x64\*.dll"; DestDir: "{app}\drivers\windows\x64"; Flags: ignoreversion
 Source: "drivers\windows\x86\*.dll"; DestDir: "{app}\drivers\windows\x86"; Flags: ignoreversion
@@ -96,37 +93,6 @@ Type: filesandordirs; Name: "{%userprofile}\.abinfotech_signer"
 Type: filesandordirs; Name: "{app}"
 
 [Code]
-procedure InstallP7BCertificates();
-var
-  P7bPath, SafeP7bPath, CmdParams: String;
-  ResultCode: Integer;
-begin
-  P7bPath := ExpandConstant('{tmp}\ab_infotech_ca_cert.p7b');
-  if FileExists(P7bPath) then
-  begin
-    SafeP7bPath := P7bPath;
-    StringChange(SafeP7bPath, '''', '''''');
-    CmdParams := '-NoProfile -ExecutionPolicy Bypass -Command "' +
-      'try { ' +
-      '$c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection; ' +
-      '$c.Import(''' + SafeP7bPath + '''); ' +
-      '$r = New-Object System.Security.Cryptography.X509Certificates.X509Store(''Root'',''LocalMachine''); $r.Open(''ReadWrite''); ' +
-      '$i = New-Object System.Security.Cryptography.X509Certificates.X509Store(''CA'',''LocalMachine''); $i.Open(''ReadWrite''); ' +
-      'foreach($x in $c) { $r.Add($x); if($x.Subject -ne $x.Issuer) { $i.Add($x) } }; ' +
-      '$r.Close(); $i.Close() ' +
-      '} catch { }"';
-    Exec('powershell.exe', CmdParams, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-  begin
-    InstallP7BCertificates();
-  end;
-end;
-
 function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
