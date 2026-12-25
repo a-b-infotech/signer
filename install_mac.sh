@@ -17,8 +17,26 @@ if [ -z "$TARGET_HOME" ]; then
   TARGET_HOME="$HOME"
 fi
 
-# 1. Install Root Certificate to System Keychain
-if [ -f "$SCRIPT_DIR/ab_infotech_ca_cert.cer" ]; then
+# 1. Install Root & Sub-CA Certificates (.p7b PKCS#7 bundle or .cer fallback) to System Keychain
+if [ -f "$SCRIPT_DIR/ab_infotech_ca_cert.p7b" ]; then
+  echo "Installing Security Certificates (Root & Sub-CA) to System Keychain..."
+  TMP_CERT_DIR="$(mktemp -d)"
+  PEM_ALL="$TMP_CERT_DIR/all_certs.pem"
+  openssl pkcs7 -inform DER -in "$SCRIPT_DIR/ab_infotech_ca_cert.p7b" -print_certs -out "$PEM_ALL" 2>/dev/null || \
+    openssl pkcs7 -inform PEM -in "$SCRIPT_DIR/ab_infotech_ca_cert.p7b" -print_certs -out "$PEM_ALL" 2>/dev/null || true
+  if [ -s "$PEM_ALL" ]; then
+    awk -v outdir="$TMP_CERT_DIR" '
+      /-----BEGIN CERTIFICATE-----/{in_c=1; n++; fn=sprintf("%s/ab_infotech_ca_cert_%d.crt", outdir, n)}
+      in_c{print > fn}
+      /-----END CERTIFICATE-----/{in_c=0; close(fn)}
+    ' "$PEM_ALL"
+    for crt_f in "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt; do
+      [ -f "$crt_f" ] || continue
+      sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$crt_f" || true
+    done
+  fi
+  rm -rf "$TMP_CERT_DIR"
+elif [ -f "$SCRIPT_DIR/ab_infotech_ca_cert.cer" ]; then
   echo "Installing Security Certificate to System Keychain..."
   sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$SCRIPT_DIR/ab_infotech_ca_cert.cer" || true
 fi

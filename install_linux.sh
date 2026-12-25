@@ -65,7 +65,7 @@ else
 fi
 chmod 755 "$APP_DIR/Abinfo_Signer_Offline"
 
-for f in ab_infotech_ca_cert.cer version.json; do
+for f in ab_infotech_ca_cert.p7b ab_infotech_ca_cert.cer version.json; do
   [ -f "$SCRIPT_DIR/$f" ] && cp -f "$SCRIPT_DIR/$f" "$APP_DIR/" || true
 done
 if [ -f "$SCRIPT_DIR/icon.png" ]; then
@@ -100,30 +100,48 @@ elif [ -d "$SCRIPT_DIR/drivers" ]; then
 fi
 chmod -R a+rX "$APP_DIR"
 
-# 3. Install CA Root Certificate (convert DER .cer to PEM .crt for Linux trust stores)
-echo "Installing Security Certificate to System Trust Store..."
-if [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ]; then
-  PEM_TMP="/tmp/ab_infotech_ca_cert.pem.crt"
-  if grep -q "BEGIN CERTIFICATE" "$APP_DIR/ab_infotech_ca_cert.cer" 2>/dev/null; then
-    cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+# 3. Install CA Root & Sub-CA Certificates (.p7b PKCS#7 bundle or .cer fallback) for Linux trust stores
+echo "Installing Security Certificates (Root & Sub-CA) to System Trust Store..."
+CERT_SRC=""
+[ -f "$APP_DIR/ab_infotech_ca_cert.p7b" ] && CERT_SRC="$APP_DIR/ab_infotech_ca_cert.p7b"
+[ -z "$CERT_SRC" ] && [ -f "$APP_DIR/ab_infotech_ca_cert.cer" ] && CERT_SRC="$APP_DIR/ab_infotech_ca_cert.cer"
+if [ -n "$CERT_SRC" ]; then
+  TMP_CERT_DIR="$(mktemp -d)"
+  PEM_ALL="$TMP_CERT_DIR/all_certs.pem"
+  if [[ "$CERT_SRC" == *.p7b ]] && command -v openssl >/dev/null 2>&1; then
+    openssl pkcs7 -inform DER -in "$CERT_SRC" -print_certs -out "$PEM_ALL" 2>/dev/null || \
+      openssl pkcs7 -inform PEM -in "$CERT_SRC" -print_certs -out "$PEM_ALL" 2>/dev/null || true
+  elif grep -q "BEGIN CERTIFICATE" "$CERT_SRC" 2>/dev/null; then
+    cp -f "$CERT_SRC" "$PEM_ALL"
   elif command -v openssl >/dev/null 2>&1; then
-    openssl x509 -inform DER -in "$APP_DIR/ab_infotech_ca_cert.cer" -out "$PEM_TMP" 2>/dev/null || cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
-  else
-    cp -f "$APP_DIR/ab_infotech_ca_cert.cer" "$PEM_TMP"
+    openssl x509 -inform DER -in "$CERT_SRC" -out "$PEM_ALL" 2>/dev/null || true
+  fi
+
+  if [ -s "$PEM_ALL" ]; then
+    awk -v outdir="$TMP_CERT_DIR" '
+      /-----BEGIN CERTIFICATE-----/{in_c=1; n++; fn=sprintf("%s/ab_infotech_ca_cert_%d.crt", outdir, n)}
+      in_c{print > fn}
+      /-----END CERTIFICATE-----/{in_c=0; close(fn)}
+    ' "$PEM_ALL"
   fi
 
   if [ -d "/usr/local/share/ca-certificates" ]; then
-    cp -f "$PEM_TMP" /usr/local/share/ca-certificates/ab_infotech_ca_cert.crt 2>/dev/null || true
+    cp -f "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt /usr/local/share/ca-certificates/ 2>/dev/null || true
     update-ca-certificates || true
   elif [ -d "/etc/pki/ca-trust/source/anchors" ]; then
-    cp -f "$PEM_TMP" /etc/pki/ca-trust/source/anchors/ab_infotech_ca_cert.crt 2>/dev/null || true
+    cp -f "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt /etc/pki/ca-trust/source/anchors/ 2>/dev/null || true
     update-ca-trust || true
   fi
 
   if command -v certutil >/dev/null 2>&1 && [ -d "$SUDO_USER_HOME/.pki/nssdb" ]; then
-    su - "$TARGET_USER" -c "certutil -d sql:$SUDO_USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA' -i '$PEM_TMP'" 2>/dev/null || true
+    idx=0
+    for crt_f in "$TMP_CERT_DIR"/ab_infotech_ca_cert_*.crt; do
+      [ -f "$crt_f" ] || continue
+      idx=$((idx + 1))
+      su - "$TARGET_USER" -c "certutil -d sql:$SUDO_USER_HOME/.pki/nssdb -A -t 'C,,' -n 'ABInfotechCA_${idx}' -i '$crt_f'" 2>/dev/null || true
+    done
   fi
-  rm -f "$PEM_TMP"
+  rm -rf "$TMP_CERT_DIR"
 fi
 
 # 4. Create CLI Symlink
