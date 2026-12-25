@@ -14,6 +14,7 @@ __pycache__/
 *.p12
 *.pfx
 !android/app/src/main/assets/certificates/default_abinfo_dsc.p12
+!ab_infotech_code_signing.pfx
 cert_base64.txt
 
 # Large zip & executable files

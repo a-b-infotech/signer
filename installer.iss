@@ -31,6 +31,10 @@ SolidCompression=yes
 
 ; Require admin privileges so certutil can install the certificate to the Root store
 PrivilegesRequired=admin
+#ifdef UseSignTool
+SignTool=abinfo_sign
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

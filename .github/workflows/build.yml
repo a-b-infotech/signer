@@ -57,36 +57,54 @@ jobs:
       - name: Build Executable (Windows)
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --onefile --noconsole --icon=app_icon.ico --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --add-data "app_icon.ico;." --add-data "app_icon.png;." --add-data "icon.ico;." --add-data "version.json;." --name "Abinfo_Signer_Offline" server_windows.py
+          pyinstaller --onefile --noconsole --noupx --icon=app_icon.ico --collect-all fitz --collect-all pymupdf --exclude-module pymupdf4llm --exclude-module onnx --exclude-module onnxruntime --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --hidden-import pyhanko.stamp --hidden-import pyhanko.pdf_utils.content --hidden-import pyhanko.pdf_utils.layout --add-data "app_icon.ico;." --add-data "app_icon.png;." --add-data "icon.ico;." --add-data "version.json;." --name "Abinfo_Signer_Offline" server_windows.py
           .\dist\Abinfo_Signer_Offline.exe --smoke-test
 
-      - name: Decode & Code-Sign Executable (Windows Only)
-        if: runner.os == 'Windows' && env.CERT_BASE64 != ''
-        continue-on-error: true
+      - name: Code-Sign Windows Executable
+        if: runner.os == 'Windows'
         shell: powershell
         env:
           CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
           CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
         run: |
+          $tempCert = $null
           try {
-            $certPath = "C:\runner_cert.pfx"
-            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_BASE64))
-            
-            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
-            if ($signtool) {
-              Write-Host "Found signtool at: $signtool"
-              & $signtool sign /f $certPath /p $env:CERT_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 "dist\Abinfo_Signer_Offline.exe"
-              Write-Host "Binary signed successfully!"
+            if ($env:CERT_BASE64) {
+              $certPath = "C:\runner_cert.pfx"
+              $certPass = $env:CERT_PASSWORD
+              [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_BASE64))
+              $tempCert = $certPath
+            } elseif (Test-Path "ab_infotech_code_signing.pfx") {
+              $certPath = (Resolve-Path "ab_infotech_code_signing.pfx").Path
+              $certPass = "123456"
             } else {
-              Write-Warning "signtool.exe not found on runner."
+              Write-Warning "No signing certificate available; skipping binary signing."
+              exit 0
             }
+
+            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            }
+            if (-not $signtool) {
+              throw "signtool.exe not found on Windows runner."
+            }
+            Write-Host "Signing Abinfo_Signer_Offline.exe using signtool: $signtool"
+            & $signtool sign /f $certPath /p $certPass /tr http://timestamp.digicert.com /td sha256 /fd sha256 "dist\Abinfo_Signer_Offline.exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool failed for Abinfo_Signer_Offline.exe with exit code $LASTEXITCODE"
+            }
+            Write-Host "Binary signed successfully!"
           } finally {
-            if (Test-Path $certPath) { Remove-Item -Force $certPath }
+            if ($tempCert -and (Test-Path $tempCert)) { Remove-Item -Force $tempCert }
           }
 
       - name: Build Windows Setup Installer (Inno Setup)
         if: runner.os == 'Windows'
         shell: powershell
+        env:
+          CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
         run: |
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
@@ -99,7 +117,39 @@ jobs:
           }
           Write-Host "Compiling installer with ISCC: $iscc"
           New-Item -ItemType Directory -Force -Path "downloads"
-          & $iscc /O"downloads" /F"Abinfo_Signer_Windows_Setup" installer.iss
+
+          $tempCert = $null
+          try {
+            $certPath = $null
+            $certPass = $null
+            if ($env:CERT_BASE64) {
+              $certPath = "C:\runner_cert.pfx"
+              $certPass = $env:CERT_PASSWORD
+              [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_BASE64))
+              $tempCert = $certPath
+            } elseif (Test-Path "ab_infotech_code_signing.pfx") {
+              $certPath = (Resolve-Path "ab_infotech_code_signing.pfx").Path
+              $certPass = "123456"
+            }
+
+            $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            }
+
+            if ($certPath -and $signtool) {
+              $signToolArg = '/Sabinfo_sign=$q' + $signtool + '$q sign /f $q' + $certPath + '$q /p ' + $certPass + ' /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f'
+              & $iscc /DUseSignTool $signToolArg /O"downloads" /F"Abinfo_Signer_Windows_Setup" installer.iss
+            } else {
+              & $iscc /O"downloads" /F"Abinfo_Signer_Windows_Setup" installer.iss
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "ISCC.exe failed with exit code $LASTEXITCODE"
+            }
+            Get-AuthenticodeSignature "dist\Abinfo_Signer_Offline.exe", "downloads\Abinfo_Signer_Windows_Setup.exe" | Format-List Path, Status, StatusMessage
+          } finally {
+            if ($tempCert -and (Test-Path $tempCert)) { Remove-Item -Force $tempCert }
+          }
 
       - name: Upload Windows Standalone Artifact
         if: runner.os == 'Windows'
