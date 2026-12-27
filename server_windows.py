@@ -1160,6 +1160,7 @@ def load_signature_settings(app):
 # =====================================================================
 DELIVERY_CFG_FILE = os.path.join(APP_DIR, "delivery_config.json")
 WA_SESSION_DIR = os.path.join(APP_DIR, "wa_session")
+MAIL_SESSION_DIR = os.path.join(APP_DIR, "mail_session")
 
 
 def _dpapi_protect(plaintext: str) -> str:
@@ -1348,9 +1349,11 @@ class _MiniCdpClient:
 class DirectDeliveryManager:
     """
     Zero-file-storage client delivery manager:
-    - One-time WhatsApp Web QR login saved only in browser profile (wa_session); files are NEVER copied/stored.
-    - One-time SMTP Email login saved protected; file bytes streamed in RAM directly from disk.
-    - Sends directly without manual button presses.
+    - One-time WhatsApp Web QR login saved only in browser profile (wa_session); files NEVER copied/stored.
+    - Dual Email login modes:
+      1) 'smtp': Direct SMTP (Gmail App Password / Outlook / Zoho / Yahoo / Custom SMTP) in RAM.
+      2) 'webmail': Normal Login ID + Password via persistent mail_session browser (Gmail/Outlook/Yahoo/Custom Webmail).
+    - Reuses warm CDP browser & cleans stale non-CDP profile locks automatically (fixes WinError 10061 & fast send).
     """
 
     SMTP_PRESETS = {
@@ -1361,6 +1364,14 @@ class DirectDeliveryManager:
         "Custom SMTP Server": ("", 587, False),
     }
 
+    WEBMAIL_PRESETS = {
+        "Gmail (mail.google.com)": "https://mail.google.com/mail/u/0/#inbox",
+        "Outlook / Hotmail (outlook.live.com)": "https://outlook.live.com/mail/0/",
+        "Yahoo Mail (mail.yahoo.com)": "https://mail.yahoo.com/",
+        "Zoho Mail (mail.zoho.in)": "https://mail.zoho.in/",
+        "Custom Webmail URL": "",
+    }
+
     @staticmethod
     def load_config() -> dict:
         cfg = {
@@ -1368,12 +1379,18 @@ class DirectDeliveryManager:
             "wa_country_code": "91",
             "wa_logged_in": False,
             "wa_auto_send": False,
+            "email_auth_mode": "smtp",
             "email_preset": "Gmail (smtp.gmail.com:587)",
             "smtp_host": "smtp.gmail.com",
             "smtp_port": 587,
             "smtp_ssl": False,
             "smtp_user": "",
             "smtp_pass": "",
+            "webmail_preset": "Gmail (mail.google.com)",
+            "webmail_url": "https://mail.google.com/mail/u/0/#inbox",
+            "webmail_user": "",
+            "webmail_pass": "",
+            "webmail_logged_in": False,
             "email_to": "",
             "email_subject_prefix": "Signed Document",
             "email_auto_send": False,
@@ -1385,6 +1402,8 @@ class DirectDeliveryManager:
                 for k, v in raw.items():
                     if k == "smtp_pass_enc":
                         cfg["smtp_pass"] = _dpapi_unprotect(v)
+                    elif k == "webmail_pass_enc":
+                        cfg["webmail_pass"] = _dpapi_unprotect(v)
                     elif k in cfg:
                         cfg[k] = v
         except Exception as e:
@@ -1398,6 +1417,8 @@ class DirectDeliveryManager:
             data = dict(cfg)
             pwd = data.pop("smtp_pass", "")
             data["smtp_pass_enc"] = _dpapi_protect(pwd) if pwd else ""
+            wpwd = data.pop("webmail_pass", "")
+            data["webmail_pass_enc"] = _dpapi_protect(wpwd) if wpwd else ""
             with open(DELIVERY_CFG_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             if CURRENT_OS != "Windows":
@@ -1464,23 +1485,63 @@ class DirectDeliveryManager:
         return digits
 
     @staticmethod
-    def is_whatsapp_session_present() -> bool:
+    def _has_profile_session(session_dir: str) -> bool:
         try:
-            if not os.path.isdir(WA_SESSION_DIR):
+            if not os.path.isdir(session_dir):
                 return False
             for sub in (
-                os.path.join(WA_SESSION_DIR, "Default", "IndexedDB"),
-                os.path.join(WA_SESSION_DIR, "Default", "Local Storage"),
+                os.path.join(session_dir, "Default", "IndexedDB"),
+                os.path.join(session_dir, "Default", "Local Storage"),
+                os.path.join(session_dir, "Default", "Cookies"),
             ):
-                if os.path.isdir(sub) and any(os.scandir(sub)):
-                    return True
+                if os.path.exists(sub):
+                    if os.path.isfile(sub) and os.path.getsize(sub) > 0:
+                        return True
+                    if os.path.isdir(sub) and any(os.scandir(sub)):
+                        return True
         except Exception:
             pass
         return False
 
+    @classmethod
+    def is_whatsapp_session_present(cls) -> bool:
+        return cls._has_profile_session(WA_SESSION_DIR)
+
+    @classmethod
+    def is_webmail_session_present(cls) -> bool:
+        return cls._has_profile_session(MAIL_SESSION_DIR)
+
+    @classmethod
+    def _terminate_profile_browser(cls, session_dir: str):
+        """Kill only stale browser processes bound to this isolated profile directory (never user's personal browser)."""
+        try:
+            norm = os.path.abspath(session_dir)
+            if CURRENT_OS == "Windows":
+                ps_cmd = (
+                    f"Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{os.path.basename(norm)}*' }} | "
+                    f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    timeout=5, capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                subprocess.run(["pkill", "-f", norm], timeout=4, capture_output=True)
+            for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"):
+                lp = os.path.join(norm, lock_name)
+                if os.path.exists(lp) or os.path.islink(lp):
+                    try:
+                        os.remove(lp)
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.debug(f"_terminate_profile_browser notice: {e}")
+
     @staticmethod
     def clear_whatsapp_session():
         try:
+            DirectDeliveryManager._terminate_profile_browser(WA_SESSION_DIR)
             if os.path.isdir(WA_SESSION_DIR):
                 shutil.rmtree(WA_SESSION_DIR, ignore_errors=True)
             cfg = DirectDeliveryManager.load_config()
@@ -1490,66 +1551,135 @@ class DirectDeliveryManager:
             logger.debug(f"clear_whatsapp_session error: {e}")
 
     @staticmethod
+    def clear_webmail_session():
+        try:
+            DirectDeliveryManager._terminate_profile_browser(MAIL_SESSION_DIR)
+            if os.path.isdir(MAIL_SESSION_DIR):
+                shutil.rmtree(MAIL_SESSION_DIR, ignore_errors=True)
+            cfg = DirectDeliveryManager.load_config()
+            cfg["webmail_logged_in"] = False
+            DirectDeliveryManager.save_config(cfg)
+        except Exception as e:
+            logger.debug(f"clear_webmail_session error: {e}")
+
+    @staticmethod
     def _pick_free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
     @staticmethod
-    def _get_running_cdp_port():
-        dap = os.path.join(WA_SESSION_DIR, "DevToolsActivePort")
-        if os.path.exists(dap):
-            try:
-                with open(dap, "r", encoding="utf-8", errors="ignore") as f:
-                    port_str = f.readline().strip()
-                if port_str.isdigit():
-                    port = int(port_str)
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as r:
-                        if r.status == 200:
-                            return port
-            except Exception:
-                pass
+    def _probe_cdp_port(port: int) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=0.9) as r:
+                return r.status == 200
+        except Exception:
+            return False
+
+    @classmethod
+    def _get_running_cdp_port(cls, session_dir: str = WA_SESSION_DIR):
+        for fname in ("DevToolsActivePort", "abi_cdp_port.txt"):
+            fpath = os.path.join(session_dir, fname)
+            if os.path.exists(fpath):
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        port_str = f.readline().strip()
+                    if port_str.isdigit():
+                        p = int(port_str)
+                        if cls._probe_cdp_port(p):
+                            return p
+                except Exception:
+                    pass
         return None
 
     @classmethod
-    def launch_whatsapp_login(cls) -> int:
+    def _ensure_cdp_browser(cls, session_dir: str, start_url: str, hide_offscreen: bool = True) -> tuple:
+        """
+        Return (port, tabs) reliably for isolated session_dir:
+        - Reuses live CDP browser in <20ms when warm.
+        - Clears stale/zombie non-CDP locks on session_dir so WinError 10061 never occurs.
+        """
         browser = cls.find_browser()
         if not browser:
-            raise RuntimeError("Google Chrome / Chromium / Edge browser was not found.")
-        os.makedirs(WA_SESSION_DIR, exist_ok=True)
-        port = cls._get_running_cdp_port()
+            raise RuntimeError("Google Chrome / Microsoft Edge / Chromium was not found on this machine.")
+        os.makedirs(session_dir, exist_ok=True)
+
+        port = cls._get_running_cdp_port(session_dir)
         if port:
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/json/new?{urllib.parse.quote('https://web.whatsapp.com/', safe=':/')}",
-                    method="PUT",
-                )
-                with urllib.request.urlopen(req, timeout=3) as _:
-                    pass
-                return port
-            except Exception:
-                pass
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as r:
+                return port, json.loads(r.read().decode("utf-8"))
+
+        # Clean up any non-CDP lock holding this isolated profile directory
+        if any(os.path.exists(os.path.join(session_dir, lk)) for lk in ("SingletonLock", "DevToolsActivePort", "abi_cdp_port.txt")):
+            cls._terminate_profile_browser(session_dir)
+            time.sleep(0.35)
+
         port = cls._pick_free_port()
         args = [
             browser,
-            f"--user-data-dir={WA_SESSION_DIR}",
+            f"--user-data-dir={session_dir}",
             f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
             "--no-first-run",
             "--no-default-browser-check",
-            "--new-window",
-            "https://web.whatsapp.com/",
+            "--disable-session-crashed-bubble",
         ]
+        if hide_offscreen:
+            args.extend(["--window-size=1024,740", "--window-position=-2400,-2400"])
+        else:
+            args.extend(["--new-window"])
+        args.append(start_url)
+
         kw = {}
         if CURRENT_OS == "Windows":
             kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen(args, **kw)
+
+        deadline = time.time() + 16.0
+        while time.time() < deadline:
+            # Check requested port OR actual port Chrome wrote into DevToolsActivePort
+            check_port = cls._get_running_cdp_port(session_dir) or port
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{check_port}/json/list", timeout=1.0) as r:
+                    tabs = json.loads(r.read().decode("utf-8"))
+                if tabs:
+                    try:
+                        with open(os.path.join(session_dir, "abi_cdp_port.txt"), "w", encoding="utf-8") as pf:
+                            pf.write(str(check_port))
+                    except Exception:
+                        pass
+                    return check_port, tabs
+            except Exception:
+                time.sleep(0.2)
+        raise RuntimeError(
+            "Browser debug port did not respond in time. Close any lingering WhatsApp/Webmail popup window and try again."
+        )
+
+    @classmethod
+    def launch_whatsapp_login(cls) -> int:
+        port, tabs = cls._ensure_cdp_browser(WA_SESSION_DIR, "https://web.whatsapp.com/", hide_offscreen=False)
+        for t in tabs:
+            if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower():
+                try:
+                    cdp = _MiniCdpClient(t["webSocketDebuggerUrl"], timeout=5.0)
+                    win_info = cdp.call("Browser.getWindowForTarget")
+                    cdp.call("Browser.setWindowBounds", {
+                        "windowId": win_info["windowId"],
+                        "bounds": {"left": 80, "top": 60, "width": 1024, "height": 740, "windowState": "normal"},
+                    })
+                    cdp.close()
+                except Exception:
+                    pass
+                break
         return port
 
     @classmethod
     def send_whatsapp_direct(cls, file_path: str, phone: str, caption: str = "", cfg: dict = None, status_cb=None):
         """
-        Hands-free WhatsApp file send via Chrome DevTools Protocol against 1-time logged-in profile.
-        Zero file duplication: uploads directly from source file_path using DOM.setFileInputFiles.
+        Fast hands-free WhatsApp file send via Chrome DevTools Protocol against persistent profile:
+        - Keeps browser & WhatsApp Web warm across sends.
+        - Uses in-page SPA link navigation (<1.5s chat switch) when #side is already loaded.
+        - Zero file storage: attaches original path via DOM.setFileInputFiles.
         """
         if not file_path or not os.path.isfile(file_path):
             raise FileNotFoundError("No valid document selected/created to send via WhatsApp.")
@@ -1558,86 +1688,61 @@ class DirectDeliveryManager:
         digits = cls.normalize_phone(phone, cfg.get("wa_country_code", "91"))
         target_url = f"https://web.whatsapp.com/send?phone={digits}"
 
-        browser = cls.find_browser()
-        if not browser:
-            raise RuntimeError("Chrome / Edge / Chromium browser is required for hands-free WhatsApp sending.")
-        os.makedirs(WA_SESSION_DIR, exist_ok=True)
-
-        port = cls._get_running_cdp_port()
-        created_tab_id = None
-        proc = None
-
         if status_cb:
-            status_cb("Connecting to WhatsApp Web session...")
+            status_cb("Connecting to WhatsApp session...")
 
-        if not port:
-            port = cls._pick_free_port()
-            args = [
-                browser,
-                f"--user-data-dir={WA_SESSION_DIR}",
-                f"--remote-debugging-port={port}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--window-size=1024,740",
-                "--window-position=-2400,-2400",
-                target_url,
-            ]
-            kw = {}
-            if CURRENT_OS == "Windows":
-                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = subprocess.Popen(args, **kw)
-            deadline = time.time() + 18.0
-            while time.time() < deadline:
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1.5) as r:
-                        tabs = json.loads(r.read().decode("utf-8"))
-                    if tabs:
-                        break
-                except Exception:
-                    time.sleep(0.4)
-        else:
-            try:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/json/new?{urllib.parse.quote(target_url, safe=':/?=&')}",
-                    method="PUT",
-                )
-                with urllib.request.urlopen(req, timeout=4) as r:
-                    tab_info = json.loads(r.read().decode("utf-8"))
-                created_tab_id = tab_info.get("id")
-            except Exception:
-                pass
-
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=4) as r:
-            tabs = json.loads(r.read().decode("utf-8"))
-
+        port, tabs = cls._ensure_cdp_browser(WA_SESSION_DIR, target_url, hide_offscreen=True)
         target_tab = None
         for t in tabs:
-            if created_tab_id and t.get("id") == created_tab_id:
+            if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower():
                 target_tab = t
                 break
-        if not target_tab:
-            for t in tabs:
-                if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower():
-                    target_tab = t
-                    break
         if not target_tab:
             for t in tabs:
                 if t.get("type") == "page":
                     target_tab = t
                     break
         if not target_tab or not target_tab.get("webSocketDebuggerUrl"):
-            raise RuntimeError("Could not attach to WhatsApp Web browser tab. Click '1-Time QR Login' first.")
+            raise RuntimeError("Could not attach to WhatsApp Web tab. Click '1-Time QR Login' in Settings -> WhatsApp & Email.")
 
         cdp = _MiniCdpClient(target_tab["webSocketDebuggerUrl"], timeout=15.0)
         try:
             cdp.call("Runtime.enable")
             cdp.call("DOM.enable")
-            if not created_tab_id and proc is None:
+
+            # Fast in-page SPA jump if WhatsApp Web is already loaded & logged in
+            spa_res = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": f"""(() => {{
+                        const onWa = location.hostname === 'web.whatsapp.com';
+                        const loaded = !!document.querySelector('#side');
+                        if (onWa && loaded) {{
+                            const a = document.createElement('a');
+                            a.href = {json.dumps(target_url)};
+                            a.style.display = 'none';
+                            document.body.appendChild(a);
+                            a.click();
+                            setTimeout(() => a.remove(), 200);
+                            return 'SPA_JUMP';
+                        }}
+                        return onWa ? 'LOADING_WA' : 'NEED_NAV';
+                    }})()""",
+                    "returnByValue": True,
+                },
+            )
+            nav_mode = (spa_res.get("result") or {}).get("value", "NEED_NAV")
+            if nav_mode == "NEED_NAV":
                 cdp.call("Page.enable")
                 cdp.call("Page.navigate", {"url": target_url})
+            elif nav_mode == "SPA_JUMP":
+                time.sleep(0.55)
 
+            # Fast poll (0.2s) for chat ready / invalid number / QR prompt
             state = "LOADING"
-            wait_end = time.time() + 40.0
+            wait_end = time.time() + 35.0
+            retried_hard_nav = False
+            start_ts = time.time()
             while time.time() < wait_end:
                 res = cdp.call(
                     "Runtime.evaluate",
@@ -1657,7 +1762,11 @@ class DirectDeliveryManager:
                 state = (res.get("result") or {}).get("value", "LOADING")
                 if state in ("READY", "QR", "INVALID_PHONE"):
                     break
-                time.sleep(0.7)
+                if nav_mode == "SPA_JUMP" and not retried_hard_nav and (time.time() - start_ts) > 4.0:
+                    retried_hard_nav = True
+                    cdp.call("Page.enable")
+                    cdp.call("Page.navigate", {"url": target_url})
+                time.sleep(0.2)
 
             if state == "QR":
                 try:
@@ -1668,14 +1777,14 @@ class DirectDeliveryManager:
                     })
                 except Exception:
                     pass
-                raise RuntimeError("WhatsApp session not logged in yet. Please scan the QR code once in the opened browser window.")
+                raise RuntimeError("WhatsApp session requires QR scan once. Please scan the QR code in the opened window.")
             if state == "INVALID_PHONE":
                 raise ValueError(f"WhatsApp reported invalid phone number: +{digits}")
             if state != "READY":
-                raise TimeoutError("Timed out waiting for WhatsApp Web chat to load.")
+                raise TimeoutError("Timed out waiting for WhatsApp Web chat to open.")
 
             if status_cb:
-                status_cb(f"Attaching {os.path.basename(abs_path)} cleanly (zero storage)...")
+                status_cb(f"Attaching {os.path.basename(abs_path)}...")
 
             node_ids = []
             for _attempt in range(3):
@@ -1691,7 +1800,7 @@ class DirectDeliveryManager:
                         "returnByValue": True,
                     },
                 )
-                time.sleep(0.7)
+                time.sleep(0.35)
                 doc_res = cdp.call("DOM.getDocument", {"depth": -1})
                 root_id = doc_res["root"]["nodeId"]
                 q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
@@ -1717,10 +1826,10 @@ class DirectDeliveryManager:
             cdp.call("DOM.setFileInputFiles", {"nodeId": chosen_nid, "files": [abs_path]})
 
             if status_cb:
-                status_cb("Sending document automatically...")
+                status_cb("Sending automatically...")
 
             sent_clicked = False
-            send_end = time.time() + 20.0
+            send_end = time.time() + 18.0
             cap_json = json.dumps(caption or "")
             while time.time() < send_end:
                 click_res = cdp.call(
@@ -1749,12 +1858,26 @@ class DirectDeliveryManager:
                 if val == "SENT":
                     sent_clicked = True
                     break
-                time.sleep(0.5)
+                time.sleep(0.2)
 
             if not sent_clicked:
                 raise TimeoutError("WhatsApp preview Send button did not appear in time.")
 
-            time.sleep(3.5)
+            # Brief flush while keeping WhatsApp warm in background for fast subsequent sends
+            flush_end = time.time() + 4.0
+            while time.time() < flush_end:
+                chk = cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": "!!document.querySelector('[data-testid=\"send\"], span[data-icon=\"send\"], span[data-icon=\"wds-ic-send-filled\"]')",
+                        "returnByValue": True,
+                    },
+                )
+                if not (chk.get("result") or {}).get("value"):
+                    time.sleep(0.8)
+                    break
+                time.sleep(0.25)
+
             cfg["wa_logged_in"] = True
             cfg["wa_phone"] = phone
             cls.save_config(cfg)
@@ -1764,11 +1887,6 @@ class DirectDeliveryManager:
                 cdp.close()
             except Exception:
                 pass
-            if created_tab_id:
-                try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/json/close/{created_tab_id}", timeout=2).read()
-                except Exception:
-                    pass
 
     @classmethod
     def test_email_login(cls, cfg: dict):
@@ -1793,10 +1911,227 @@ class DirectDeliveryManager:
                 srv.noop()
 
     @classmethod
-    def send_email_direct(cls, file_path: str, to_addrs: str = None, subject: str = None, body: str = None, cfg: dict = None):
+    def launch_webmail_login(cls, cfg: dict = None) -> int:
+        """Open isolated webmail session window & pre-fill saved Email Login ID / Password once."""
+        cfg = cfg or cls.load_config()
+        url = (cfg.get("webmail_url") or "https://mail.google.com/mail/u/0/#inbox").strip()
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        port, tabs = cls._ensure_cdp_browser(MAIL_SESSION_DIR, url, hide_offscreen=False)
+        target_tab = next((t for t in tabs if t.get("type") == "page"), None)
+        email_u = (cfg.get("webmail_user") or "").strip()
+        email_p = cfg.get("webmail_pass") or ""
+        if target_tab and target_tab.get("webSocketDebuggerUrl") and (email_u or email_p):
+            def _autofill():
+                try:
+                    cdp = _MiniCdpClient(target_tab["webSocketDebuggerUrl"], timeout=10.0)
+                    cdp.call("Runtime.enable")
+                    u_j = json.dumps(email_u)
+                    p_j = json.dumps(email_p)
+                    for _ in range(16):
+                        res = cdp.call(
+                            "Runtime.evaluate",
+                            {
+                                "expression": f"""(() => {{
+                                    const u = {u_j}, p = {p_j};
+                                    const emailInp = document.querySelector('input[type="email"], input#identifierId, input[name="loginfmt"], input[name="username"], input#login-username');
+                                    if (emailInp && u && !emailInp.value) {{
+                                        emailInp.focus();
+                                        emailInp.value = u;
+                                        emailInp.dispatchEvent(new Event('input', {{bubbles: true}}));
+                                        emailInp.dispatchEvent(new Event('change', {{bubbles: true}}));
+                                    }}
+                                    const passInp = document.querySelector('input[type="password"]:not([aria-hidden="true"])');
+                                    if (passInp && p && !passInp.value && passInp.offsetParent !== null) {{
+                                        passInp.focus();
+                                        passInp.value = p;
+                                        passInp.dispatchEvent(new Event('input', {{bubbles: true}}));
+                                        passInp.dispatchEvent(new Event('change', {{bubbles: true}}));
+                                        return 'FILLED_PASS';
+                                    }}
+                                    if (document.querySelector('[gh="cm"], button[aria-label*="New mail"], a[data-test-id="compose-button"]')) return 'LOGGED_IN';
+                                    return 'WAITING';
+                                }})()""",
+                                "returnByValue": True,
+                            },
+                        )
+                        if (res.get("result") or {}).get("value") in ("FILLED_PASS", "LOGGED_IN"):
+                            break
+                        time.sleep(0.5)
+                    cdp.close()
+                except Exception:
+                    pass
+            threading.Thread(target=_autofill, daemon=True).start()
+        return port
+
+    @classmethod
+    def send_webmail_direct(cls, file_path: str, to_addrs: str, subject: str = None, body: str = None, cfg: dict = None, status_cb=None):
+        """
+        Hands-free browser webmail send (Gmail / Outlook / Yahoo / Zoho / Custom Webmail) using saved login session.
+        Zero file duplication: uploads source file directly via DOM.setFileInputFiles and clicks Send automatically.
+        """
+        if not file_path or not os.path.isfile(file_path):
+            raise FileNotFoundError("No valid document selected/created to send via Email.")
+        abs_path = os.path.abspath(file_path)
+        cfg = cfg or cls.load_config()
+        recips = [x.strip() for x in re.split(r"[,;]+", (to_addrs or "")) if x.strip()]
+        if not recips:
+            raise ValueError("Please enter a valid recipient Email ID.")
+
+        fname = os.path.basename(file_path)
+        prefix = (cfg.get("email_subject_prefix") or "Signed Document").strip()
+        subj = (subject or f"{prefix}: {fname}").strip()
+        msg_body = body or f"Please find attached: {fname}\n\nSent directly via A B INFOTECH Signer (Zero-Storage Client Delivery)."
+        to_str = ", ".join(recips)
+
+        base_url = (cfg.get("webmail_url") or "https://mail.google.com/mail/u/0/#inbox").strip()
+        if not base_url.startswith(("http://", "https://")):
+            base_url = "https://" + base_url
+        is_gmail = "mail.google.com" in base_url.lower()
+        compose_url = (
+            f"https://mail.google.com/mail/?view=cm&fs=1&tf=1&to={urllib.parse.quote(to_str)}"
+            f"&su={urllib.parse.quote(subj)}&body={urllib.parse.quote(msg_body)}"
+            if is_gmail else base_url
+        )
+
+        if status_cb:
+            status_cb("Opening Webmail compose session...")
+
+        port, tabs = cls._ensure_cdp_browser(MAIL_SESSION_DIR, compose_url, hide_offscreen=True)
+        target_tab = next((t for t in tabs if t.get("type") == "page"), None)
+        if not target_tab or not target_tab.get("webSocketDebuggerUrl"):
+            raise RuntimeError("Could not connect to Webmail browser session. Open Settings -> WhatsApp & Email -> 1-Time Webmail Login.")
+
+        cdp = _MiniCdpClient(target_tab["webSocketDebuggerUrl"], timeout=15.0)
+        try:
+            cdp.call("Runtime.enable")
+            cdp.call("DOM.enable")
+            cdp.call("Page.enable")
+            cdp.call("Page.navigate", {"url": compose_url})
+
+            # Wait for either Compose view OR login page
+            state = "LOADING"
+            wait_end = time.time() + 25.0
+            while time.time() < wait_end:
+                res = cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": """(() => {
+                            if (document.querySelector('input#identifierId, input[name="loginfmt"], form[action*="login"] input[type="password"]')) return 'NEEDS_LOGIN';
+                            if (document.querySelector('input[type="file"], div[aria-label="Send"][role="button"], button[aria-label="Send"], button[data-test-id="compose-send-button"]')) return 'COMPOSE_READY';
+                            const cm = document.querySelector('[gh="cm"], button[aria-label*="New mail" i], a[data-test-id="compose-button"]');
+                            if (cm) { cm.click(); return 'CLICKED_COMPOSE'; }
+                            return 'LOADING';
+                        })()""",
+                        "returnByValue": True,
+                    },
+                )
+                state = (res.get("result") or {}).get("value", "LOADING")
+                if state in ("COMPOSE_READY", "NEEDS_LOGIN"):
+                    break
+                time.sleep(0.35)
+
+            if state == "NEEDS_LOGIN":
+                try:
+                    win_info = cdp.call("Browser.getWindowForTarget")
+                    cdp.call("Browser.setWindowBounds", {
+                        "windowId": win_info["windowId"],
+                        "bounds": {"left": 80, "top": 60, "width": 1024, "height": 740, "windowState": "normal"},
+                    })
+                except Exception:
+                    pass
+                raise RuntimeError("Webmail session not signed in yet. Sign in once in the opened browser window or Settings -> WhatsApp & Email.")
+
+            if state != "COMPOSE_READY":
+                raise TimeoutError("Timed out waiting for Webmail compose editor.")
+
+            # Ensure To / Subject / Body fields are populated on non-Gmail webmail clients too
+            if not is_gmail:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"""(() => {{
+                            const toEl = document.querySelector('input[aria-label*="To" i], input[name="to"], div[aria-label*="To" i][contenteditable="true"]');
+                            if (toEl) {{
+                                toEl.focus();
+                                if (toEl.tagName === 'INPUT') {{
+                                    toEl.value = {json.dumps(to_str)};
+                                    toEl.dispatchEvent(new Event('input', {{bubbles: true}}));
+                                }} else {{
+                                    document.execCommand('insertText', false, {json.dumps(to_str)});
+                                }}
+                            }}
+                            const suEl = document.querySelector('input[name="subjectbox"], input[placeholder*="subject" i], input[aria-label*="subject" i]');
+                            if (suEl && !suEl.value) {{
+                                suEl.focus();
+                                suEl.value = {json.dumps(subj)};
+                                suEl.dispatchEvent(new Event('input', {{bubbles: true}}));
+                            }}
+                        }})()""",
+                    },
+                )
+
+            if status_cb:
+                status_cb(f"Attaching {fname} directly (zero storage)...")
+
+            doc_res = cdp.call("DOM.getDocument", {"depth": -1})
+            root_id = doc_res["root"]["nodeId"]
+            q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
+            node_ids = q_res.get("nodeIds") or []
+            if not node_ids:
+                raise RuntimeError("Could not locate Webmail file attachment input.")
+            cdp.call("DOM.setFileInputFiles", {"nodeId": node_ids[0], "files": [abs_path]})
+
+            if status_cb:
+                status_cb("Uploading & sending Email automatically...")
+
+            # Wait briefly for upload bar to finish and click Send automatically
+            time.sleep(1.5)
+            send_end = time.time() + 25.0
+            clicked = False
+            while time.time() < send_end:
+                sr = cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": """(() => {
+                            const busy = document.querySelector('[role="progressbar"]:not([aria-valuenow="100"]), .dQ[aria-busy="true"]');
+                            if (busy && busy.offsetParent !== null) return 'UPLOADING';
+                            const btn = document.querySelector('div[aria-label*="Send"][role="button"], button[aria-label*="Send" i], button[data-test-id="compose-send-button"]');
+                            if (!btn) return 'NO_BTN';
+                            if (btn.getAttribute('aria-disabled') === 'true' || btn.disabled) return 'DISABLED';
+                            btn.click();
+                            return 'SENT';
+                        })()""",
+                        "returnByValue": True,
+                    },
+                )
+                if (sr.get("result") or {}).get("value") == "SENT":
+                    clicked = True
+                    break
+                time.sleep(0.35)
+
+            if not clicked:
+                raise TimeoutError("Webmail Send button did not become active in time.")
+
+            time.sleep(2.0)
+            cfg["webmail_logged_in"] = True
+            cfg["email_to"] = to_str
+            cls.save_config(cfg)
+            return recips
+        finally:
+            try:
+                cdp.close()
+            except Exception:
+                pass
+
+    @classmethod
+    def send_email_direct(cls, file_path: str, to_addrs: str = None, subject: str = None, body: str = None, cfg: dict = None, status_cb=None):
         if not file_path or not os.path.isfile(file_path):
             raise FileNotFoundError("No valid document selected/created to send via Email.")
         cfg = cfg or cls.load_config()
+        if (cfg.get("email_auth_mode") or "smtp").lower() == "webmail":
+            return cls.send_webmail_direct(file_path, to_addrs or cfg.get("email_to") or "", subject=subject, body=body, cfg=cfg, status_cb=status_cb)
+
         host = (cfg.get("smtp_host") or "").strip()
         port = int(cfg.get("smtp_port") or 587)
         user = (cfg.get("smtp_user") or "").strip()
@@ -1804,7 +2139,7 @@ class DirectDeliveryManager:
         use_ssl = bool(cfg.get("smtp_ssl")) or port == 465
         recips = [x.strip() for x in re.split(r"[,;]+", (to_addrs or cfg.get("email_to") or "")) if x.strip()]
         if not host or not user or not pwd:
-            raise ValueError("Email SMTP not configured yet. Complete the 1-time Email setup in 'AI & Send'.")
+            raise ValueError("Email SMTP not configured yet. Open Settings -> WhatsApp & Email.")
         if not recips:
             raise ValueError("No recipient email address specified.")
 
@@ -1938,7 +2273,8 @@ class ToolOnlyOfflineAI:
             cand = app._resolve_send_candidate_path()
             cfg = DirectDeliveryManager.load_config()
             wa_ok = cfg.get("wa_logged_in") or DirectDeliveryManager.is_whatsapp_session_present()
-            em_ok = bool(cfg.get("smtp_user") and cfg.get("smtp_pass"))
+            mode = (cfg.get("email_auth_mode") or "smtp").upper()
+            em_ok = (bool(cfg.get("smtp_user") and cfg.get("smtp_pass")) if mode == "SMTP" else (cfg.get("webmail_logged_in") or DirectDeliveryManager.is_webmail_session_present() or bool(cfg.get("webmail_user"))))
             tier = LicenseManager.get_tier_label() if hasattr(LicenseManager, "get_tier_label") else "Active"
             reg_email = LicenseManager.get_effective_client_email() if hasattr(LicenseManager, "get_effective_client_email") else "sales@a-b-infotech.in"
             return (
@@ -1947,8 +2283,8 @@ class ToolOnlyOfflineAI:
                 f"• Client Email: {reg_email}\n"
                 f"• Latest/Active File: {cand if cand else 'None loaded'}\n"
                 f"• OCR Editor Doc: {os.path.basename(app.virtual_editor.pdf_path) if getattr(app, 'virtual_editor', None) and app.virtual_editor.pdf_path else 'Empty'}\n"
-                f"• WhatsApp Session: {'Ready (Logged In)' if wa_ok else 'Needs 1-Time QR Login'}\n"
-                f"• Email SMTP Setup: {'Configured (' + cfg.get('smtp_user', '') + ')' if em_ok else 'Not Configured'}\n"
+                f"• WhatsApp Session: {'Ready (1-Time QR Linked)' if wa_ok else 'Needs 1-Time QR Login (in Settings)'}\n"
+                f"• Email Client ({mode}): {'Configured' if em_ok else 'Configure in Settings -> WhatsApp & Email'}\n"
                 f"• Auto-Send: WhatsApp={'ON' if app.auto_send_wa_var.get() else 'OFF'} | Email={'ON' if app.auto_send_email_var.get() else 'OFF'}"
             )
 
@@ -1974,7 +2310,11 @@ class ToolOnlyOfflineAI:
 
         if ("whatsapp" in low and "login" in low) or ("qr" in low and ("whatsapp" in low or "login" in low)):
             app._launch_whatsapp_qr_login()
-            return "🔐 Opening browser for 1-time WhatsApp Web QR login. Scan once and close when linked."
+            return "🔐 Opening browser for 1-time WhatsApp Web QR login. Scan once and keep linked."
+
+        if ("email" in low or "mail" in low) and ("login" in low or "setup" in low or "setting" in low):
+            app.root.after(50, lambda: app.open_settings_dialog(initial_tab="delivery"))
+            return "⚙️ Opening Settings -> WhatsApp & Email setup..."
 
         if "auto send" in low or "autosend" in low:
             enable = any(w in low for w in ("on", "enable", "true", "start", "yes"))
@@ -13367,9 +13707,22 @@ class SettingsDialog:
 
         self._build_drivers_tab(tab_drv)
 
+        tab_deliv_wrap = ttk.Frame(self.notebook)
+        self.notebook.add(tab_deliv_wrap, text="📲 WhatsApp & Email")
+        deliv_cv = tk.Canvas(tab_deliv_wrap, bg="#F1F5F9", highlightthickness=0, bd=0)
+        deliv_sb = ttk.Scrollbar(tab_deliv_wrap, orient="vertical", command=deliv_cv.yview)
+        tab_deliv = tk.Frame(deliv_cv, bg="#F1F5F9", padx=10, pady=8)
+        tab_deliv.bind("<Configure>", lambda e: deliv_cv.configure(scrollregion=deliv_cv.bbox("all")))
+        deliv_win = deliv_cv.create_window((0, 0), window=tab_deliv, anchor="nw")
+        deliv_cv.bind("<Configure>", lambda e: deliv_cv.itemconfigure(deliv_win, width=e.width))
+        deliv_cv.configure(yscrollcommand=deliv_sb.set)
+        deliv_cv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        deliv_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self._build_delivery_tab(tab_deliv)
 
-
-        if initial_tab == "drivers":
+        if initial_tab == "delivery":
+            self.notebook.select(tab_deliv_wrap)
+        elif initial_tab == "drivers":
 
             self.notebook.select(tab_drv)
 
@@ -13668,6 +14021,142 @@ class SettingsDialog:
             messagebox.showerror("Server Error", f"Could not restart server:\n{msg}", parent=self.dialog)
 
 
+
+
+    def _build_delivery_tab(self, parent):
+        tk.Label(parent, text="⚡ Direct Zero-Storage WhatsApp & Email Client", font=get_sys_font(10, "bold"), fg="#1E3A8A", bg="#F1F5F9").pack(anchor=tk.W)
+        tk.Label(
+            parent,
+            text="🔒 Zero-Storage Guarantee: Login once here; files send directly from disk/RAM with zero stored copies.\nSending asks for target client Mobile No. / Email ID each time so documents always reach the right recipient.",
+            font=get_sys_font(7, "italic"), fg="#047857", bg="#F1F5F9", wraplength=660, justify="left",
+        ).pack(anchor=tk.W, pady=(2, 8))
+
+        # 1. WhatsApp Direct Card
+        wa_card = tk.Frame(parent, bg="#F0FDF4", relief=tk.SOLID, bd=1, padx=10, pady=8)
+        wa_card.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(wa_card, text="📲 WhatsApp Direct Client (1-Time QR Login • Fast SPA Session)", font=get_sys_font(9, "bold"), fg="#166534", bg="#F0FDF4").pack(anchor=tk.W)
+        self.lbl_wa_session_status = tk.Label(wa_card, text="", font=get_sys_font(8, "bold"), bg="#F0FDF4", justify="left")
+        self.lbl_wa_session_status.pack(anchor=tk.W, pady=(2, 6))
+
+        wa_btn_r = tk.Frame(wa_card, bg="#F0FDF4")
+        wa_btn_r.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(wa_btn_r, text="🔐 1-Time QR Login", style="Primary3D.TButton", command=self.main_app._launch_whatsapp_qr_login).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(wa_btn_r, text="🧹 Reset WA Login", style="Tool3D.TButton", command=self.main_app._clear_whatsapp_login).pack(side=tk.LEFT)
+
+        wa_num_r = tk.Frame(wa_card, bg="#F0FDF4")
+        wa_num_r.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(wa_num_r, text="Default Country Code:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
+        ttk.Entry(wa_num_r, textvariable=self.main_app.wa_cc_var, width=5, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(4, 10))
+        tk.Label(wa_num_r, text="Default / Auto-Send Phone:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
+        ttk.Entry(wa_num_r, textvariable=self.main_app.wa_phone_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+
+        wa_act_r = tk.Frame(wa_card, bg="#F0FDF4")
+        wa_act_r.pack(fill=tk.X)
+        tk.Checkbutton(wa_act_r, text="Auto-Send via WhatsApp after Sign/Save", variable=self.main_app.auto_send_wa_var, command=self.main_app._save_delivery_vars_to_disk, font=get_sys_font(8, "bold"), fg="#166534", bg="#F0FDF4").pack(side=tk.LEFT)
+        ttk.Button(wa_act_r, text="💾 Save WA Settings", style="Tool3D.TButton", command=self.main_app._save_delivery_vars_to_disk).pack(side=tk.RIGHT)
+
+        # 2. Email Direct Card (Two Modes: SMTP + Webmail Login)
+        em_card = tk.Frame(parent, bg="#EFF6FF", relief=tk.SOLID, bd=1, padx=10, pady=8)
+        em_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(em_card, text="📧 Email Direct Client (2 Login Modes)", font=get_sys_font(9, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(anchor=tk.W)
+        self.lbl_email_login_status = tk.Label(em_card, text="", font=get_sys_font(8, "bold"), bg="#EFF6FF", justify="left")
+        self.lbl_email_login_status.pack(anchor=tk.W, pady=(2, 6))
+
+        mode_r = tk.Frame(em_card, bg="#DBEAFE", relief=tk.SOLID, bd=1, padx=6, pady=4)
+        mode_r.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(mode_r, text="Login Mode:", font=get_sys_font(8, "bold"), fg="#1E3A8A", bg="#DBEAFE").pack(side=tk.LEFT, padx=(0, 8))
+
+        smtp_box = tk.Frame(em_card, bg="#EFF6FF")
+        webmail_box = tk.Frame(em_card, bg="#EFF6FF")
+
+        def _toggle_email_mode():
+            m = self.main_app.email_auth_mode_var.get()
+            if m == "webmail":
+                smtp_box.pack_forget()
+                webmail_box.pack(fill=tk.X, pady=(0, 4))
+            else:
+                webmail_box.pack_forget()
+                smtp_box.pack(fill=tk.X, pady=(0, 4))
+            self.main_app._save_delivery_vars_to_disk()
+
+        tk.Radiobutton(mode_r, text="Mode 1: SMTP Server (App Password)", variable=self.main_app.email_auth_mode_var, value="smtp", command=_toggle_email_mode, bg="#DBEAFE", font=get_sys_font(8, "bold")).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Radiobutton(mode_r, text="Mode 2: Webmail Login ID & Password (Gmail/Outlook/Other)", variable=self.main_app.email_auth_mode_var, value="webmail", command=_toggle_email_mode, bg="#DBEAFE", font=get_sys_font(8, "bold")).pack(side=tk.LEFT)
+
+        # Mode 1: SMTP UI
+        pr_r = tk.Frame(smtp_box, bg="#EFF6FF")
+        pr_r.pack(fill=tk.X, pady=2)
+        tk.Label(pr_r, text="Provider:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        cb_pr = ttk.Combobox(pr_r, textvariable=self.main_app.email_preset_var, values=list(DirectDeliveryManager.SMTP_PRESETS.keys()), state="readonly", font=get_sys_font(8))
+        cb_pr.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        cb_pr.bind("<<ComboboxSelected>>", self.main_app._on_smtp_preset_changed)
+
+        srv_r = tk.Frame(smtp_box, bg="#EFF6FF")
+        srv_r.pack(fill=tk.X, pady=2)
+        tk.Label(srv_r, text="SMTP Host:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(srv_r, textvariable=self.main_app.smtp_host_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Entry(srv_r, textvariable=self.main_app.smtp_port_var, width=6, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Checkbutton(srv_r, text="SSL", variable=self.main_app.smtp_ssl_var, bg="#EFF6FF", font=get_sys_font(8)).pack(side=tk.RIGHT)
+
+        usr_r = tk.Frame(smtp_box, bg="#EFF6FF")
+        usr_r.pack(fill=tk.X, pady=2)
+        tk.Label(usr_r, text="From Email:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(usr_r, textvariable=self.main_app.smtp_user_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        pwd_r = tk.Frame(smtp_box, bg="#EFF6FF")
+        pwd_r.pack(fill=tk.X, pady=2)
+        tk.Label(pwd_r, text="App Pass:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(pwd_r, textvariable=self.main_app.smtp_pass_var, show="*", font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        sm_btn = tk.Frame(smtp_box, bg="#EFF6FF")
+        sm_btn.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(sm_btn, text="✓ Save & Test SMTP Login", style="Primary3D.TButton", command=self.main_app._test_and_save_email_login).pack(side=tk.RIGHT)
+
+        # Mode 2: Webmail Login UI
+        wm_pr = tk.Frame(webmail_box, bg="#EFF6FF")
+        wm_pr.pack(fill=tk.X, pady=2)
+        tk.Label(wm_pr, text="Webmail:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        cb_wm = ttk.Combobox(wm_pr, textvariable=self.main_app.webmail_preset_var, values=list(DirectDeliveryManager.WEBMAIL_PRESETS.keys()), state="readonly", font=get_sys_font(8))
+        cb_wm.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        cb_wm.bind("<<ComboboxSelected>>", self.main_app._on_webmail_preset_changed)
+
+        wm_ur = tk.Frame(webmail_box, bg="#EFF6FF")
+        wm_ur.pack(fill=tk.X, pady=2)
+        tk.Label(wm_ur, text="Login URL:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(wm_ur, textvariable=self.main_app.webmail_url_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        wm_u = tk.Frame(webmail_box, bg="#EFF6FF")
+        wm_u.pack(fill=tk.X, pady=2)
+        tk.Label(wm_u, text="Login ID:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(wm_u, textvariable=self.main_app.webmail_user_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        wm_p = tk.Frame(webmail_box, bg="#EFF6FF")
+        wm_p.pack(fill=tk.X, pady=2)
+        tk.Label(wm_p, text="Password:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(wm_p, textvariable=self.main_app.webmail_pass_var, show="*", font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        wm_b = tk.Frame(webmail_box, bg="#EFF6FF")
+        wm_b.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(wm_b, text="🔐 Save & 1-Time Webmail Login", style="Primary3D.TButton", command=self.main_app._launch_webmail_login).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(wm_b, text="🧹 Reset Mail Login", style="Tool3D.TButton", command=self.main_app._clear_webmail_login).pack(side=tk.RIGHT)
+
+        # Common Email Default To & Auto-Send
+        to_r = tk.Frame(em_card, bg="#EFF6FF")
+        to_r.pack(fill=tk.X, pady=(6, 2))
+        tk.Label(to_r, text="Default To:", font=get_sys_font(8), width=11, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Entry(to_r, textvariable=self.main_app.email_to_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        auto_em_r = tk.Frame(em_card, bg="#EFF6FF")
+        auto_em_r.pack(fill=tk.X, pady=(2, 0))
+        tk.Checkbutton(auto_em_r, text="Auto-Send via Email after Sign/Save", variable=self.main_app.auto_send_email_var, command=self.main_app._save_delivery_vars_to_disk, font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(side=tk.LEFT)
+        ttk.Button(auto_em_r, text="💾 Save", style="Tool3D.TButton", command=self.main_app._save_delivery_vars_to_disk).pack(side=tk.RIGHT)
+
+        self.main_app.lbl_wa_session_status = self.lbl_wa_session_status
+        self.main_app.lbl_email_login_status = self.lbl_email_login_status
+        if self.main_app.email_auth_mode_var.get() == "webmail":
+            webmail_box.pack(fill=tk.X, pady=(0, 4))
+        else:
+            smtp_box.pack(fill=tk.X, pady=(0, 4))
+        self.main_app._refresh_delivery_badges()
 
     def _build_license_tab(self, parent):
 
@@ -15248,20 +15737,26 @@ class VisualPdfSignerApp:
 
         load_signature_settings(self)
         self.last_output_path = None
+        self._ai_chat_history = []
+        self.ai_chat_win = None
         self._delivery_cfg = DirectDeliveryManager.load_config()
         self.wa_phone_var = tk.StringVar(value=self._delivery_cfg.get("wa_phone", ""))
         self.wa_cc_var = tk.StringVar(value=self._delivery_cfg.get("wa_country_code", "91"))
         self.auto_send_wa_var = tk.BooleanVar(value=bool(self._delivery_cfg.get("wa_auto_send", False)))
+        self.email_auth_mode_var = tk.StringVar(value=self._delivery_cfg.get("email_auth_mode", "smtp"))
         self.email_preset_var = tk.StringVar(value=self._delivery_cfg.get("email_preset", "Gmail (smtp.gmail.com:587)"))
         self.smtp_host_var = tk.StringVar(value=self._delivery_cfg.get("smtp_host", "smtp.gmail.com"))
         self.smtp_port_var = tk.StringVar(value=str(self._delivery_cfg.get("smtp_port", 587)))
         self.smtp_ssl_var = tk.BooleanVar(value=bool(self._delivery_cfg.get("smtp_ssl", False)))
         self.smtp_user_var = tk.StringVar(value=self._delivery_cfg.get("smtp_user", ""))
         self.smtp_pass_var = tk.StringVar(value=self._delivery_cfg.get("smtp_pass", ""))
+        self.webmail_preset_var = tk.StringVar(value=self._delivery_cfg.get("webmail_preset", "Gmail (mail.google.com)"))
+        self.webmail_url_var = tk.StringVar(value=self._delivery_cfg.get("webmail_url", "https://mail.google.com/mail/u/0/#inbox"))
+        self.webmail_user_var = tk.StringVar(value=self._delivery_cfg.get("webmail_user", ""))
+        self.webmail_pass_var = tk.StringVar(value=self._delivery_cfg.get("webmail_pass", ""))
         self.email_to_var = tk.StringVar(value=self._delivery_cfg.get("email_to", ""))
         self.email_subj_var = tk.StringVar(value=self._delivery_cfg.get("email_subject_prefix", "Signed Document"))
         self.auto_send_email_var = tk.BooleanVar(value=bool(self._delivery_cfg.get("email_auto_send", False)))
-        self._ai_busy = False
         self.loaded_certs = []
 
         self.signature_areas = []
@@ -15754,6 +16249,7 @@ class VisualPdfSignerApp:
 
         ttk.Button(btn_box, text="💬 WhatsApp: +91 7016797720", style="Tool3D.TButton", command=self.open_whatsapp).pack(side=tk.LEFT, padx=4)
 
+        ttk.Button(btn_box, text="🤖 AI Chat", style="Tool3D.TButton", command=self.open_ai_chat_popup).pack(side=tk.LEFT, padx=4)
         ttk.Button(btn_box, text="⚙️ Settings", style="Tool3D.TButton", command=self.open_settings_dialog).pack(side=tk.LEFT, padx=4)
 
 
@@ -15847,9 +16343,7 @@ class VisualPdfSignerApp:
 
         self._build_tab_ocr_edit(self.tab_ocr_edit)
 
-        self.tab_ai_send = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_ai_send, text=" 🤖 AI & Send ")
-        self._build_tab_ai_send(self.tab_ai_send)
+
 
         # 8. ℹ️ About & License
 
@@ -16054,10 +16548,6 @@ class VisualPdfSignerApp:
         ds_row.pack(fill=tk.X, pady=(4, 0))
         ttk.Button(ds_row, text="📲 Send WhatsApp", style="Tool3D.TButton", command=lambda: self._send_file_whatsapp()).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
         ttk.Button(ds_row, text="📧 Send Email", style="Tool3D.TButton", command=lambda: self._send_file_email()).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
-        auto_r = tk.Frame(bot_f, bg="#FFFFFF")
-        auto_r.pack(fill=tk.X, pady=(2, 0))
-        tk.Checkbutton(auto_r, text="Auto-Send WA", variable=self.auto_send_wa_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#047857", bg="#FFFFFF").pack(side=tk.LEFT)
-        tk.Checkbutton(auto_r, text="Auto-Send Email", variable=self.auto_send_email_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#1D4ED8", bg="#FFFFFF").pack(side=tk.LEFT, padx=(6, 0))
         disclaimer = "Note: Adobe validity tick depends on Adobe's live validation & Trusted Root list."
 
         tk.Label(bot_f, text=disclaimer, font=get_sys_font(7, "italic"), fg="#DC2626", bg="#FFFFFF", wraplength=410).pack(pady=(2, 0))
@@ -18022,7 +18512,7 @@ class VisualPdfSignerApp:
 
 
     # =========================================================================
-    # TAB 7.5: 🤖 OFFLINE TOOL-ONLY AI & DIRECT SEND (ZERO FILE STORAGE)
+    # ZERO-STORAGE DIRECT SEND & OFFLINE AI POPUP CHATBOT
     # =========================================================================
     def _on_file_output_ready(self, out_path):
         if out_path and os.path.exists(out_path):
@@ -18055,12 +18545,17 @@ class VisualPdfSignerApp:
             "wa_phone": self.wa_phone_var.get().strip(),
             "wa_country_code": (self.wa_cc_var.get() or "91").strip(),
             "wa_auto_send": bool(self.auto_send_wa_var.get()),
+            "email_auth_mode": self.email_auth_mode_var.get() or "smtp",
             "email_preset": self.email_preset_var.get(),
             "smtp_host": self.smtp_host_var.get().strip(),
             "smtp_port": port_val,
             "smtp_ssl": bool(self.smtp_ssl_var.get()),
             "smtp_user": self.smtp_user_var.get().strip(),
             "smtp_pass": self.smtp_pass_var.get(),
+            "webmail_preset": self.webmail_preset_var.get(),
+            "webmail_url": self.webmail_url_var.get().strip(),
+            "webmail_user": self.webmail_user_var.get().strip(),
+            "webmail_pass": self.webmail_pass_var.get(),
             "email_to": self.email_to_var.get().strip(),
             "email_subject_prefix": (self.email_subj_var.get() or "Signed Document").strip(),
             "email_auto_send": bool(self.auto_send_email_var.get()),
@@ -18071,24 +18566,41 @@ class VisualPdfSignerApp:
 
     def _refresh_delivery_badges(self):
         if hasattr(self, "lbl_wa_session_status"):
-            ok = self._delivery_cfg.get("wa_logged_in") or DirectDeliveryManager.is_whatsapp_session_present()
-            self.lbl_wa_session_status.config(
-                text="✓ WhatsApp Session Ready (1-Time QR Linked)" if ok else "⚠️ Not Linked — Click '1-Time QR Login' once",
-                fg="#047857" if ok else "#B45309",
-            )
+            try:
+                if self.lbl_wa_session_status.winfo_exists():
+                    ok = self._delivery_cfg.get("wa_logged_in") or DirectDeliveryManager.is_whatsapp_session_present()
+                    self.lbl_wa_session_status.config(
+                        text="✓ WhatsApp Session Ready (1-Time QR Linked)" if ok else "⚠️ Not Linked — Click '1-Time QR Login' once",
+                        fg="#047857" if ok else "#B45309",
+                    )
+            except Exception:
+                pass
         if hasattr(self, "lbl_email_login_status"):
-            ok = bool(self.smtp_user_var.get().strip() and self.smtp_pass_var.get())
-            self.lbl_email_login_status.config(
-                text=f"✓ Email Client Ready ({self.smtp_user_var.get().strip()})" if ok else "⚠️ Enter SMTP Credentials once & Save",
-                fg="#047857" if ok else "#B45309",
-            )
+            try:
+                if self.lbl_email_login_status.winfo_exists():
+                    mode = self.email_auth_mode_var.get()
+                    if mode == "webmail":
+                        ok = self._delivery_cfg.get("webmail_logged_in") or DirectDeliveryManager.is_webmail_session_present()
+                        u = self.webmail_user_var.get().strip()
+                        self.lbl_email_login_status.config(
+                            text=f"✓ Webmail Session Ready ({u or 'Browser Linked'})" if ok else "⚠️ Enter Email ID/Pass & click 'Save & 1-Time Webmail Login'",
+                            fg="#047857" if ok else "#B45309",
+                        )
+                    else:
+                        ok = bool(self.smtp_user_var.get().strip() and self.smtp_pass_var.get())
+                        self.lbl_email_login_status.config(
+                            text=f"✓ SMTP Client Ready ({self.smtp_user_var.get().strip()})" if ok else "⚠️ Enter SMTP Credentials once & Save",
+                            fg="#047857" if ok else "#B45309",
+                        )
+            except Exception:
+                pass
 
     def _launch_whatsapp_qr_login(self):
         try:
             DirectDeliveryManager.launch_whatsapp_login()
-            if hasattr(self, "lbl_wa_session_status"):
+            if hasattr(self, "lbl_wa_session_status") and self.lbl_wa_session_status.winfo_exists():
                 self.lbl_wa_session_status.config(
-                    text="🔐 Browser opened for QR scan. Scan once to enable hands-free sending.",
+                    text="🔐 Browser opened for QR scan. Scan once to enable instant background sending.",
                     fg="#0284C7",
                 )
         except Exception as e:
@@ -18098,8 +18610,6 @@ class VisualPdfSignerApp:
         DirectDeliveryManager.clear_whatsapp_session()
         self._delivery_cfg["wa_logged_in"] = False
         self._refresh_delivery_badges()
-        if hasattr(self, "lbl_delivery_live"):
-            self.lbl_delivery_live.config(text="🧹 Cleared WhatsApp browser session.", fg="#475569")
 
     def _on_smtp_preset_changed(self, _evt=None):
         preset = self.email_preset_var.get()
@@ -18110,10 +18620,34 @@ class VisualPdfSignerApp:
             self.smtp_port_var.set(str(port))
             self.smtp_ssl_var.set(use_ssl)
 
+    def _on_webmail_preset_changed(self, _evt=None):
+        preset = self.webmail_preset_var.get()
+        if preset in DirectDeliveryManager.WEBMAIL_PRESETS:
+            u = DirectDeliveryManager.WEBMAIL_PRESETS[preset]
+            if u:
+                self.webmail_url_var.set(u)
+
+    def _launch_webmail_login(self):
+        try:
+            self._save_delivery_vars_to_disk()
+            DirectDeliveryManager.launch_webmail_login(self._delivery_cfg)
+            if hasattr(self, "lbl_email_login_status") and self.lbl_email_login_status.winfo_exists():
+                self.lbl_email_login_status.config(
+                    text="🔐 Webmail opened in browser. Sign in once (auto-fills ID/Pass if set).",
+                    fg="#0284C7",
+                )
+        except Exception as e:
+            messagebox.showerror("Webmail Login Error", str(e))
+
+    def _clear_webmail_login(self):
+        DirectDeliveryManager.clear_webmail_session()
+        self._delivery_cfg["webmail_logged_in"] = False
+        self._refresh_delivery_badges()
+
     def _test_and_save_email_login(self):
         try:
             self._save_delivery_vars_to_disk()
-            if hasattr(self, "lbl_email_login_status"):
+            if hasattr(self, "lbl_email_login_status") and self.lbl_email_login_status.winfo_exists():
                 self.lbl_email_login_status.config(text="⏳ Verifying SMTP login...", fg="#0284C7")
             cfg = dict(self._delivery_cfg)
 
@@ -18122,17 +18656,101 @@ class VisualPdfSignerApp:
                     DirectDeliveryManager.test_email_login(cfg)
                     self.root.after(0, lambda: (
                         self._refresh_delivery_badges(),
-                        messagebox.showinfo("Email Login Verified", f"✓ SMTP authentication succeeded for {cfg.get('smtp_user')}!\nCredentials protected & saved locally (zero file storage)."),
+                        messagebox.showinfo("Email Login Verified", f"✓ SMTP authentication succeeded for {cfg.get('smtp_user')}!\nCredentials protected locally (zero file storage)."),
                     ))
                 except Exception as ex:
                     self.root.after(0, lambda m=str(ex): (
-                        self.lbl_email_login_status.config(text=f"❌ SMTP Error: {m[:60]}", fg="#DC2626") if hasattr(self, "lbl_email_login_status") else None,
+                        self.lbl_email_login_status.config(text=f"❌ SMTP Error: {m[:60]}", fg="#DC2626") if hasattr(self, "lbl_email_login_status") and self.lbl_email_login_status.winfo_exists() else None,
                         messagebox.showerror("Email Login Error", m),
                     ))
 
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
             messagebox.showerror("Email Config Error", str(e))
+
+    def _prompt_recipient_dialog(self, kind: str, fname: str):
+        """Always prompt client Mobile No. (WhatsApp) or Email ID + Subject (Email) before sending."""
+        result = {}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("📲 Send via WhatsApp" if kind == "whatsapp" else "📧 Send via Email")
+        try:
+            dlg.resizable(False, False)
+        except Exception:
+            pass
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_app_icon(dlg)
+
+        wrap = tk.Frame(dlg, bg="#FFFFFF", padx=16, pady=12)
+        wrap.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(wrap, text=f"Document: {fname}", font=get_sys_font(8, "bold"), fg="#0E7490", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 8))
+
+        if kind == "whatsapp":
+            tk.Label(wrap, text="Enter Client WhatsApp Mobile Number:", font=get_sys_font(9, "bold"), fg="#166534", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 4))
+            row = tk.Frame(wrap, bg="#FFFFFF")
+            row.pack(fill=tk.X, pady=(0, 10))
+            cc_v = tk.StringVar(value=self.wa_cc_var.get() or "91")
+            ph_v = tk.StringVar(value=self.wa_phone_var.get() or "")
+            tk.Label(row, text="+", font=get_sys_font(9, "bold"), bg="#FFFFFF").pack(side=tk.LEFT)
+            ttk.Entry(row, textvariable=cc_v, width=4, font=get_sys_font(9)).pack(side=tk.LEFT, padx=(1, 6))
+            ent = ttk.Entry(row, textvariable=ph_v, width=26, font=get_sys_font(9))
+            ent.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ent.focus_set()
+            ent.select_range(0, tk.END)
+
+            def _submit(_e=None):
+                num = ph_v.get().strip()
+                if not num:
+                    messagebox.showwarning("Mobile Number Required", "Please enter recipient WhatsApp mobile number.", parent=dlg)
+                    return
+                self.wa_cc_var.set(cc_v.get().strip() or "91")
+                self.wa_phone_var.set(num)
+                result["phone"] = num
+                dlg.destroy()
+
+            ent.bind("<Return>", _submit)
+            btns = tk.Frame(wrap, bg="#FFFFFF")
+            btns.pack(fill=tk.X)
+            ttk.Button(btns, text="📲 Send WhatsApp Now", style="Primary3D.TButton", command=_submit).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+            ttk.Button(btns, text="Cancel", style="Tool3D.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
+        else:
+            mode_lbl = "Webmail Browser" if self.email_auth_mode_var.get() == "webmail" else "SMTP Client"
+            tk.Label(wrap, text=f"Enter Recipient Client Email ID ({mode_lbl}):", font=get_sys_font(9, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W, pady=(0, 4))
+            to_v = tk.StringVar(value=self.email_to_var.get() or "")
+            subj_v = tk.StringVar(value=f"{self.email_subj_var.get() or 'Signed Document'}: {fname}")
+            ent_to = ttk.Entry(wrap, textvariable=to_v, width=38, font=get_sys_font(9))
+            ent_to.pack(fill=tk.X, pady=(0, 6))
+            ent_to.focus_set()
+            ent_to.select_range(0, tk.END)
+            tk.Label(wrap, text="Subject:", font=get_sys_font(8), fg="#475569", bg="#FFFFFF").pack(anchor=tk.W)
+            ttk.Entry(wrap, textvariable=subj_v, width=38, font=get_sys_font(8)).pack(fill=tk.X, pady=(2, 10))
+
+            def _submit(_e=None):
+                addr = to_v.get().strip()
+                if not addr or "@" not in addr:
+                    messagebox.showwarning("Email Required", "Please enter a valid recipient Email ID.", parent=dlg)
+                    return
+                self.email_to_var.set(addr)
+                result["to"] = addr
+                result["subject"] = subj_v.get().strip()
+                dlg.destroy()
+
+            ent_to.bind("<Return>", _submit)
+            btns = tk.Frame(wrap, bg="#FFFFFF")
+            btns.pack(fill=tk.X)
+            ttk.Button(btns, text="📧 Send Email Now", style="Primary3D.TButton", command=_submit).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+            ttk.Button(btns, text="Cancel", style="Tool3D.TButton", command=dlg.destroy).pack(side=tk.RIGHT)
+
+        dlg.update_idletasks()
+        try:
+            sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+            w, h = dlg.winfo_width(), dlg.winfo_height()
+            dlg.geometry(f"+{(sw - w)//2}+{(sh - h)//2}")
+        except Exception:
+            pass
+        self.root.wait_window(dlg)
+        return result
 
     def _send_file_whatsapp(self, file_path=None, phone_override=None, from_ai=False, silent=False):
         fpath = file_path or self._resolve_send_candidate_path()
@@ -18142,48 +18760,42 @@ class VisualPdfSignerApp:
                 messagebox.showwarning("WhatsApp Direct Send", msg)
             return msg
 
-        phone = (phone_override or self.wa_phone_var.get() or "").strip()
-        if not phone:
-            if from_ai or silent:
-                return "⚠️ Please specify a WhatsApp phone number (e.g. 'send whatsapp to +919876543210') or save a default number in '🤖 AI & Send'."
-            phone = simpledialog.askstring("WhatsApp Recipient", "Enter WhatsApp phone number (with country code e.g. +919876543210):", parent=self.root)
-            if not phone or not phone.strip():
+        if phone_override:
+            phone = phone_override.strip()
+        elif silent:
+            phone = (self.wa_phone_var.get() or "").strip()
+            if not phone:
+                return "No default WhatsApp number."
+        else:
+            # Always prompt client mobile number cleanly every time user clicks Send WhatsApp
+            ans = self._prompt_recipient_dialog("whatsapp", os.path.basename(fpath))
+            phone = ans.get("phone", "").strip()
+            if not phone:
                 return "Cancelled."
-            self.wa_phone_var.set(phone.strip())
             self._save_delivery_vars_to_disk()
 
         cfg = DirectDeliveryManager.load_config()
-        if hasattr(self, "lbl_delivery_live"):
-            self.lbl_delivery_live.config(text=f"📲 Sending {os.path.basename(fpath)} to WhatsApp ({phone})...", fg="#0284C7")
 
         def _worker():
             try:
                 digits = DirectDeliveryManager.send_whatsapp_direct(
-                    fpath,
-                    phone,
-                    caption=f"Document: {os.path.basename(fpath)}",
-                    cfg=cfg,
-                    status_cb=lambda s: self.root.after(0, lambda st=s: self.lbl_delivery_live.config(text=f"📲 {st}", fg="#0284C7") if hasattr(self, "lbl_delivery_live") else None),
+                    fpath, phone, caption=f"Document: {os.path.basename(fpath)}", cfg=cfg
                 )
                 self._delivery_cfg["wa_logged_in"] = True
                 self.root.after(0, lambda: (
                     self._refresh_delivery_badges(),
-                    self.lbl_delivery_live.config(text=f"✓ Sent directly to WhatsApp +{digits}: {os.path.basename(fpath)} (0 files stored)", fg="#047857") if hasattr(self, "lbl_delivery_live") else None,
                     self._append_ai_message("AI Tool Bot", f"✓ WhatsApp file sent hands-free to +{digits}: {os.path.basename(fpath)} (zero file storage)."),
                 ))
                 if not silent and not from_ai:
-                    self.root.after(0, lambda: messagebox.showinfo("WhatsApp Sent", f"✓ Sent directly without manual click:\n• File: {os.path.basename(fpath)}\n• Recipient: +{digits}\n• Stored Copies: None (zero file storage)"))
+                    self.root.after(0, lambda: messagebox.showinfo("WhatsApp Sent", f"✓ Sent directly:\n• File: {os.path.basename(fpath)}\n• Mobile No.: +{digits}\n• Stored Copies: None (zero file storage)"))
             except Exception as ex:
                 err_txt = str(ex)
-                self.root.after(0, lambda: (
-                    self.lbl_delivery_live.config(text=f"❌ WhatsApp Send Failed: {err_txt[:90]}", fg="#DC2626") if hasattr(self, "lbl_delivery_live") else None,
-                    self._append_ai_message("AI Tool Bot", f"❌ WhatsApp send error: {err_txt}"),
-                ))
+                self.root.after(0, lambda: self._append_ai_message("AI Tool Bot", f"❌ WhatsApp send error: {err_txt}"))
                 if not silent and not from_ai:
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("WhatsApp Direct Send Failed", m))
 
         threading.Thread(target=_worker, daemon=True).start()
-        return f"📲 Sending '{os.path.basename(fpath)}' directly to WhatsApp {phone} (no click needed, zero storage)..."
+        return f"📲 Sending '{os.path.basename(fpath)}' fast to WhatsApp {phone} (zero storage)..."
 
     def _send_file_email(self, file_path=None, to_override=None, subject_override=None, from_ai=False, silent=False):
         fpath = file_path or self._resolve_send_candidate_path()
@@ -18195,62 +18807,72 @@ class VisualPdfSignerApp:
 
         self._save_delivery_vars_to_disk()
         cfg = dict(self._delivery_cfg)
-        if not cfg.get("smtp_user") or not cfg.get("smtp_pass"):
-            msg = "⚠️ Configure 1-time Email SMTP login in '🤖 AI & Send' tab first."
+        mode = (cfg.get("email_auth_mode") or "smtp").lower()
+        if mode == "smtp" and (not cfg.get("smtp_user") or not cfg.get("smtp_pass")):
+            msg = "⚠️ Configure 1-time Email SMTP login (or switch to Webmail Login) in Settings -> WhatsApp & Email first."
             if not from_ai and not silent:
                 messagebox.showwarning("Email Setup Needed", msg)
-                self.notebook.select(self.tab_ai_send)
+                self.open_settings_dialog(initial_tab="delivery")
+            return msg
+        if mode == "webmail" and not DirectDeliveryManager.is_webmail_session_present() and not cfg.get("webmail_user"):
+            msg = "⚠️ Sign in once via Settings -> WhatsApp & Email -> Mode 2 Webmail Login first."
+            if not from_ai and not silent:
+                messagebox.showwarning("Webmail Login Needed", msg)
+                self.open_settings_dialog(initial_tab="delivery")
             return msg
 
-        to_addr = (to_override or self.email_to_var.get() or "").strip()
-        if not to_addr:
-            if from_ai or silent:
-                return "⚠️ Please provide recipient email (e.g. 'send email to client@example.com') or set default To address."
-            to_addr = simpledialog.askstring("Email Recipient", "Enter recipient email address:", parent=self.root)
-            if not to_addr or not to_addr.strip():
+        subj_val = subject_override
+        if to_override:
+            to_addr = to_override.strip()
+        elif silent:
+            to_addr = (self.email_to_var.get() or "").strip()
+            if not to_addr:
+                return "No default Email ID."
+        else:
+            # Always prompt client Email ID cleanly every time user clicks Send Email
+            ans = self._prompt_recipient_dialog("email", os.path.basename(fpath))
+            to_addr = ans.get("to", "").strip()
+            if not to_addr:
                 return "Cancelled."
-            self.email_to_var.set(to_addr.strip())
+            subj_val = subj_val or ans.get("subject")
             self._save_delivery_vars_to_disk()
             cfg = dict(self._delivery_cfg)
-
-        if hasattr(self, "lbl_delivery_live"):
-            self.lbl_delivery_live.config(text=f"📧 Sending {os.path.basename(fpath)} to {to_addr}...", fg="#0284C7")
 
         def _worker():
             try:
                 recips = DirectDeliveryManager.send_email_direct(
-                    fpath, to_addrs=to_addr, subject=subject_override, cfg=cfg
+                    fpath, to_addrs=to_addr, subject=subj_val, cfg=cfg
                 )
                 self.root.after(0, lambda: (
-                    self.lbl_delivery_live.config(text=f"✓ Sent directly via Email to {', '.join(recips)}: {os.path.basename(fpath)} (0 files stored)", fg="#047857") if hasattr(self, "lbl_delivery_live") else None,
-                    self._append_ai_message("AI Tool Bot", f"✓ Email sent hands-free to {', '.join(recips)}: {os.path.basename(fpath)} (streamed from RAM, zero file storage)."),
+                    self._refresh_delivery_badges(),
+                    self._append_ai_message("AI Tool Bot", f"✓ Email sent hands-free ({mode.upper()}) to {', '.join(recips)}: {os.path.basename(fpath)} (zero file storage)."),
                 ))
                 if not silent and not from_ai:
-                    self.root.after(0, lambda: messagebox.showinfo("Email Sent", f"✓ Sent directly via SMTP client:\n• File: {os.path.basename(fpath)}\n• To: {', '.join(recips)}\n• Stored Copies: None (zero file storage)"))
+                    self.root.after(0, lambda: messagebox.showinfo("Email Sent", f"✓ Sent directly ({mode.upper()}):\n• File: {os.path.basename(fpath)}\n• To: {', '.join(recips)}\n• Stored Copies: None (zero file storage)"))
             except Exception as ex:
                 err_txt = str(ex)
-                self.root.after(0, lambda: (
-                    self.lbl_delivery_live.config(text=f"❌ Email Send Failed: {err_txt[:90]}", fg="#DC2626") if hasattr(self, "lbl_delivery_live") else None,
-                    self._append_ai_message("AI Tool Bot", f"❌ Email send error: {err_txt}"),
-                ))
+                self.root.after(0, lambda: self._append_ai_message("AI Tool Bot", f"❌ Email send error: {err_txt}"))
                 if not silent and not from_ai:
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("Email Direct Send Failed", m))
 
         threading.Thread(target=_worker, daemon=True).start()
-        return f"📧 Sending '{os.path.basename(fpath)}' directly to {to_addr} via SMTP client (zero storage)..."
+        return f"📧 Sending '{os.path.basename(fpath)}' directly ({mode.upper()}) to {to_addr} (zero storage)..."
 
     def _trigger_auto_send(self, out_path):
         if not out_path or not os.path.isfile(out_path):
             return
         if self.auto_send_wa_var.get() and self.wa_phone_var.get().strip():
             self._send_file_whatsapp(file_path=out_path, silent=True)
-        if self.auto_send_email_var.get() and self.email_to_var.get().strip() and self.smtp_user_var.get().strip():
+        if self.auto_send_email_var.get() and self.email_to_var.get().strip():
             self._send_file_email(file_path=out_path, silent=True)
 
     def _append_ai_message(self, speaker: str, message: str):
+        self._ai_chat_history.append((speaker, message))
         if not hasattr(self, "ai_chat_log"):
             return
         try:
+            if not self.ai_chat_log.winfo_exists():
+                return
             self.ai_chat_log.config(state=tk.NORMAL)
             tag = "user" if speaker == "You" else ("err" if message.startswith(("❌", "⚠️", "🔒")) else "bot")
             self.ai_chat_log.insert(tk.END, f"\n{speaker}: ", ("bold_" + tag,))
@@ -18261,7 +18883,8 @@ class VisualPdfSignerApp:
             pass
 
     def _clear_ai_chat(self):
-        if hasattr(self, "ai_chat_log"):
+        self._ai_chat_history.clear()
+        if hasattr(self, "ai_chat_log") and self.ai_chat_log.winfo_exists():
             self.ai_chat_log.config(state=tk.NORMAL)
             self.ai_chat_log.delete("1.0", tk.END)
             self.ai_chat_log.config(state=tk.DISABLED)
@@ -18282,121 +18905,49 @@ class VisualPdfSignerApp:
         reply = ToolOnlyOfflineAI.execute(self, text)
         self._append_ai_message("AI Tool Bot", reply)
 
-    def _build_tab_ai_send(self, parent):
-        split = tk.Frame(parent, bg="#F1F5F9")
-        split.pack(fill=tk.BOTH, expand=True)
+    def open_ai_chat_popup(self):
+        """Open AI Chat strictly inside a clean standalone popup window (NOT inside a notebook tab)."""
+        if hasattr(self, "ai_chat_win") and self.ai_chat_win is not None:
+            try:
+                if self.ai_chat_win.winfo_exists():
+                    self.ai_chat_win.deiconify()
+                    self.ai_chat_win.lift()
+                    self.ai_chat_win.focus_force()
+                    return
+            except Exception:
+                pass
 
-        left_outer = tk.Frame(split, bg="#FFFFFF", width=430, relief=tk.RAISED, bd=1)
-        left_outer.pack(side=tk.LEFT, fill=tk.Y)
-        left_outer.pack_propagate(False)
+        win = tk.Toplevel(self.root)
+        self.ai_chat_win = win
+        win.title("🤖 Offline Tool-Only AI Assistant — A B INFOTECH")
+        if CURRENT_OS != "Windows":
+            _apply_responsive_window(win, 700, 520, 340, 280)
+        else:
+            win.geometry("700x520")
+            win.minsize(460, 360)
+        win.transient(self.root)
+        apply_app_icon(win)
 
-        left_canvas = tk.Canvas(left_outer, bg="#FFFFFF", highlightthickness=0)
-        left_scroll = ttk.Scrollbar(left_outer, orient="vertical", command=left_canvas.yview)
-        left = tk.Frame(left_canvas, bg="#FFFFFF", padx=10, pady=8)
-        left.bind("<Configure>", lambda e: left_canvas.configure(scrollregion=left_canvas.bbox("all")))
-        left_canvas.create_window((0, 0), window=left, anchor="nw", width=408)
-        left_canvas.configure(yscrollcommand=left_scroll.set)
-        left_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        left_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        wrap_w = 380
-        is_tiny = False
+        outer = tk.Frame(win, bg="#FFFFFF", padx=10, pady=8)
+        outer.pack(fill=tk.BOTH, expand=True)
 
-        tk.Label(left, text="⚡ Direct Zero-Storage Client Delivery", font=get_sys_font(10, "bold"), fg="#1E3A8A", bg="#FFFFFF").pack(anchor=tk.W)
-        tk.Label(
-            left,
-            text="🔒 Zero-Storage Guarantee: Login once; files send directly from disk/RAM with zero stored copies.",
-            font=get_sys_font(7, "italic"), fg="#047857", bg="#FFFFFF", wraplength=wrap_w, justify="left",
-        ).pack(anchor=tk.W, pady=(1, 6))
-
-        wa_card = tk.Frame(left, bg="#F0FDF4", relief=tk.SOLID, bd=1, padx=8, pady=7)
-        wa_card.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(wa_card, text="📲 WhatsApp Direct Client (1-Time QR Login)", font=get_sys_font(9, "bold"), fg="#166534", bg="#F0FDF4").pack(anchor=tk.W)
-        self.lbl_wa_session_status = tk.Label(wa_card, text="", font=get_sys_font(8, "bold"), bg="#F0FDF4", wraplength=wrap_w - 16, justify="left")
-        self.lbl_wa_session_status.pack(anchor=tk.W, pady=(2, 4))
-
-        wa_btn_r = tk.Frame(wa_card, bg="#F0FDF4")
-        wa_btn_r.pack(fill=tk.X, pady=(0, 4))
-        ttk.Button(wa_btn_r, text="🔐 1-Time QR Login", style="Primary3D.TButton", command=self._launch_whatsapp_qr_login).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-        ttk.Button(wa_btn_r, text="🧹 Reset", style="Tool3D.TButton", command=self._clear_whatsapp_login).pack(side=tk.RIGHT)
-
-        wa_num_r = tk.Frame(wa_card, bg="#F0FDF4")
-        wa_num_r.pack(fill=tk.X, pady=(2, 4))
-        tk.Label(wa_num_r, text="CC:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
-        ttk.Entry(wa_num_r, textvariable=self.wa_cc_var, width=4, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(2, 6))
-        tk.Label(wa_num_r, text="Phone:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
-        ttk.Entry(wa_num_r, textvariable=self.wa_phone_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
-
-        wa_act_r = tk.Frame(wa_card, bg="#F0FDF4")
-        wa_act_r.pack(fill=tk.X)
-        tk.Checkbutton(wa_act_r, text="Auto-Send after Sign/Save", variable=self.auto_send_wa_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(8, "bold"), fg="#166534", bg="#F0FDF4").pack(side=tk.LEFT)
-        ttk.Button(wa_act_r, text="💾 Save", style="Tool3D.TButton", command=self._save_delivery_vars_to_disk).pack(side=tk.RIGHT)
-        ttk.Button(wa_card, text="📲 Send Latest File via WhatsApp Now", style="Primary3D.TButton", command=lambda: self._send_file_whatsapp()).pack(fill=tk.X, ipady=3, pady=(5, 0))
-
-        em_card = tk.Frame(left, bg="#EFF6FF", relief=tk.SOLID, bd=1, padx=8, pady=7)
-        em_card.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(em_card, text="📧 Email Direct Client (1-Time SMTP Login)", font=get_sys_font(9, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(anchor=tk.W)
-        self.lbl_email_login_status = tk.Label(em_card, text="", font=get_sys_font(8, "bold"), bg="#EFF6FF", wraplength=wrap_w - 16, justify="left")
-        self.lbl_email_login_status.pack(anchor=tk.W, pady=(2, 4))
-
-        pr_r = tk.Frame(em_card, bg="#EFF6FF")
-        pr_r.pack(fill=tk.X, pady=2)
-        tk.Label(pr_r, text="Provider:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-        cb_pr = ttk.Combobox(pr_r, textvariable=self.email_preset_var, values=list(DirectDeliveryManager.SMTP_PRESETS.keys()), state="readonly", font=get_sys_font(8))
-        cb_pr.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        cb_pr.bind("<<ComboboxSelected>>", self._on_smtp_preset_changed)
-
-        srv_r = tk.Frame(em_card, bg="#EFF6FF")
-        srv_r.pack(fill=tk.X, pady=2)
-        tk.Label(srv_r, text="SMTP:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-        ttk.Entry(srv_r, textvariable=self.smtp_host_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-        ttk.Entry(srv_r, textvariable=self.smtp_port_var, width=5, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 2))
-        tk.Checkbutton(srv_r, text="SSL", variable=self.smtp_ssl_var, bg="#EFF6FF", font=get_sys_font(7)).pack(side=tk.RIGHT)
-
-        usr_r = tk.Frame(em_card, bg="#EFF6FF")
-        usr_r.pack(fill=tk.X, pady=2)
-        tk.Label(usr_r, text="From:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-        ttk.Entry(usr_r, textvariable=self.smtp_user_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        pwd_r = tk.Frame(em_card, bg="#EFF6FF")
-        pwd_r.pack(fill=tk.X, pady=2)
-        tk.Label(pwd_r, text="App Pass:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-        ttk.Entry(pwd_r, textvariable=self.smtp_pass_var, show="*", font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        to_r = tk.Frame(em_card, bg="#EFF6FF")
-        to_r.pack(fill=tk.X, pady=2)
-        tk.Label(to_r, text="To:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-        ttk.Entry(to_r, textvariable=self.email_to_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        em_act_r = tk.Frame(em_card, bg="#EFF6FF")
-        em_act_r.pack(fill=tk.X, pady=(3, 0))
-        tk.Checkbutton(em_act_r, text="Auto-Send after Sign/Save", variable=self.auto_send_email_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(side=tk.LEFT)
-        ttk.Button(em_act_r, text="✓ Save & Test", style="Tool3D.TButton", command=self._test_and_save_email_login).pack(side=tk.RIGHT)
-        ttk.Button(em_card, text="📧 Send Latest File via Email Now", style="Primary3D.TButton", command=lambda: self._send_file_email()).pack(fill=tk.X, ipady=3, pady=(5, 0))
-
-        self.lbl_delivery_live = tk.Label(left, text="Ready for zero-storage direct delivery.", font=get_sys_font(8, "bold"), fg="#475569", bg="#FFFFFF", wraplength=wrap_w, justify="left")
-        self.lbl_delivery_live.pack(anchor=tk.W, pady=(2, 4))
-        self._refresh_delivery_badges()
-
-        right = tk.Frame(split, bg="#FFFFFF", relief=tk.RAISED, bd=1, padx=10, pady=8)
-        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(4, 0))
-
-        hdr = tk.Frame(right, bg="#0F172A", padx=10, pady=7)
+        hdr = tk.Frame(outer, bg="#0F172A", padx=10, pady=7)
         hdr.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(hdr, text="🤖 Offline Tool-Only AI Assistant", font=get_sys_font(10, "bold"), fg="#FFFFFF", bg="#0F172A").pack(side=tk.LEFT)
-        tk.Label(hdr, text="100% Offline • Executes This Tool Only", font=get_sys_font(8, "bold"), fg="#34D399", bg="#0F172A").pack(side=tk.RIGHT)
+        tk.Label(hdr, text="🤖 Offline Tool-Only AI Chat", font=get_sys_font(10, "bold"), fg="#FFFFFF", bg="#0F172A").pack(side=tk.LEFT)
+        tk.Label(hdr, text="100% Offline • Tool Only", font=get_sys_font(8, "bold"), fg="#34D399", bg="#0F172A").pack(side=tk.RIGHT)
 
-        chips = tk.Frame(right, bg="#F8FAFC", padx=4, pady=4, relief=tk.SOLID, bd=1)
+        chips = tk.Frame(outer, bg="#F8FAFC", padx=4, pady=4, relief=tk.SOLID, bd=1)
         chips.pack(fill=tk.X, pady=(0, 6))
         for label, cmd_txt in [
             ("❓ Help", "help"), ("📊 Status", "status"), ("🔍 Run OCR", "run ocr"),
-            ("📑 Searchable", "make searchable pdf"), ("🧹 Clear OCR", "clear ocr"),
-            ("🪪 Mask Aadhaar", "mask aadhaar"), ("🚀 Sign PDF", "sign pdf"),
-            ("📲 Send WA", "send whatsapp"), ("📧 Send Email", "send email"), ("🧹 Clear Chat", "__CLEAR__"),
+            ("🧹 Clear OCR", "clear ocr"), ("🪪 Mask Aadhaar", "mask aadhaar"),
+            ("🚀 Sign", "sign pdf"), ("📲 WA", "send whatsapp"),
+            ("📧 Email", "send email"), ("🧹 Clear", "__CLEAR__"),
         ]:
             act = self._clear_ai_chat if cmd_txt == "__CLEAR__" else (lambda c=cmd_txt: self._on_ai_send_command(c))
             ttk.Button(chips, text=label, style="Tool3D.TButton", command=act).pack(side=tk.LEFT, padx=2, pady=1)
 
-        chat_wrap = tk.Frame(right, bg="#F8FAFC", relief=tk.SOLID, bd=1)
+        chat_wrap = tk.Frame(outer, bg="#F8FAFC", relief=tk.SOLID, bd=1)
         chat_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
         ch_scr = ttk.Scrollbar(chat_wrap, orient=tk.VERTICAL)
         ch_scr.pack(side=tk.RIGHT, fill=tk.Y)
@@ -18411,19 +18962,28 @@ class VisualPdfSignerApp:
         self.ai_chat_log.tag_configure("err", font=get_sys_font(9), foreground="#991B1B")
         self.ai_chat_log.config(state=tk.DISABLED)
 
-        inp_row = tk.Frame(right, bg="#FFFFFF")
+        if not self._ai_chat_history:
+            self._ai_chat_history.append((
+                "AI Tool Bot",
+                "Welcome! I am your offline AI assistant built strictly for A B INFOTECH Signer & PDF Power Suite.\n"
+                "Give commands for Sign PDF, OCR & Edit, Mask Maker, Compress, Merge, Verify, Remove Sign, or Send WhatsApp/Email (WhatsApp & Email settings live in ⚙️ Settings).",
+            ))
+        self.ai_chat_log.config(state=tk.NORMAL)
+        for spk, msg in self._ai_chat_history:
+            tag = "user" if spk == "You" else ("err" if msg.startswith(("❌", "⚠️", "🔒")) else "bot")
+            self.ai_chat_log.insert(tk.END, f"\n{spk}: ", ("bold_" + tag,))
+            self.ai_chat_log.insert(tk.END, f"{msg}\n", (tag,))
+        self.ai_chat_log.see(tk.END)
+        self.ai_chat_log.config(state=tk.DISABLED)
+
+        inp_row = tk.Frame(outer, bg="#FFFFFF")
         inp_row.pack(fill=tk.X)
         self.ai_input_var = tk.StringVar()
         ent_ai = ttk.Entry(inp_row, textvariable=self.ai_input_var, font=get_sys_font(9))
         ent_ai.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=4)
         ent_ai.bind("<Return>", lambda _e: self._on_ai_send_command())
-        ttk.Button(inp_row, text="▶ Execute Command", style="Primary3D.TButton", command=self._on_ai_send_command).pack(side=tk.RIGHT, ipady=2)
-
-        self._append_ai_message(
-            "AI Tool Bot",
-            "Welcome! I am your offline AI assistant built strictly for A B INFOTECH Signer & PDF Power Suite.\n"
-            "Give any command for Sign PDF, OCR & Edit, Mask Maker, Compress, Merge, Verify, Remove Sign, or Direct WhatsApp/Email Send. General off-tool questions are blocked.",
-        )
+        ent_ai.focus_set()
+        ttk.Button(inp_row, text="▶ Execute", style="Primary3D.TButton", command=self._on_ai_send_command).pack(side=tk.RIGHT, ipady=2)
 
 
     # TAB 7: ℹ️ ABOUT & LICENSE
