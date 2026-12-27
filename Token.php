@@ -1,8 +1,20 @@
 <?php
-// A B INFOTECH - Unified Digital Signer & PDF Power Suite License API
+// A B INFOTECH - Unified Digital Signer & PDF Power Suite License API (Free-Hosting Optimized)
 ini_set('display_errors', 0);
 error_reporting(0);
-session_start();
+
+// Only open PHP file-locked sessions when rendering workspace UI or handling PDF upload/reset.
+// Stateless API calls skip session_start() to avoid entry-process locking on free shared hosting.
+$__apiAction = $_GET['action'] ?? '';
+$__isStatelessApi = in_array($__apiAction, [
+    'tunnel_poll', 'tunnel_respond', 'tunnel_push', 'tunnel_status',
+    'set_server_ip', 'get_server_ip', 'proxy_api',
+    'browser_sync', 'verify_license', 'get_latest_version'
+], true) || (isset($_REQUEST['key']) && $__apiAction === '');
+
+if (!$__isStatelessApi && session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
 
 // Set Timezone to India to ensure EXACT time matching for expiration
 date_default_timezone_set('Asia/Kolkata');
@@ -92,13 +104,21 @@ if (isset($_GET['action']) && $_GET['action'] === 'tunnel_respond') {
     exit;
 }
 
-// 3. Web Client Tunnel Push (Used by browser to execute sign/cert request through Web Server Tunnel)
+// 3. Web Client Tunnel Push (Low-overhead bounded wait for free shared hosting)
 if (isset($_GET['action']) && $_GET['action'] === 'tunnel_push') {
     header('Access-Control-Allow-Origin: *');
     $tunnel_id = preg_replace('/[^a-zA-Z0-9_\-]/', '', $_GET['tunnel_id'] ?? 'default');
     $endpoint = isset($_GET['endpoint']) ? '/' . ltrim($_GET['endpoint'], '/') : '/api/health';
     $dir = $TUNNEL_BASE_DIR . '/' . $tunnel_id;
     if (!is_dir($dir)) @mkdir($dir, 0777, true);
+
+    $hbFile = $dir . '/heartbeat.txt';
+    if (!file_exists($hbFile) || (time() - intval(@file_get_contents($hbFile))) > 30) {
+        http_response_code(503);
+        header('Content-Type: application/json');
+        echo json_encode(['status' => 'error', 'message' => 'Cloud Tunnel is offline (desktop/mobile signer not connected).']);
+        exit;
+    }
 
     $job_id = uniqid('job_', true);
     $jobData = [
@@ -118,12 +138,14 @@ if (isset($_GET['action']) && $_GET['action'] === 'tunnel_push') {
     }
 
     file_put_contents($dir . '/req_' . $job_id . '.json', json_encode($jobData));
+    unset($jobData);
 
-    // Wait up to 35 seconds for connected hardware token signer to respond
+    // Bounded <= 12s poll at 250ms ticks so PHP never hits free-hosting max_execution_time
     $respJsonFile = $dir . '/resp_' . $job_id . '.json';
     $respBinFile = $dir . '/resp_' . $job_id . '.bin';
     $waited = 0;
-    while ($waited < 350) {
+    while ($waited < 48) {
+        clearstatcache(true, $respJsonFile);
         if (file_exists($respJsonFile)) {
             $respData = json_decode(file_get_contents($respJsonFile), true);
             if (!empty($respData['has_binary']) && file_exists($respBinFile)) {
@@ -140,7 +162,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'tunnel_push') {
                 exit;
             }
         }
-        usleep(100000);
+        usleep(250000);
         $waited++;
     }
 
@@ -149,7 +171,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'tunnel_push') {
     header('Content-Type: application/json');
     echo json_encode([
         'status' => 'error',
-        'message' => 'Cloud Tunnel Timeout: The connected USB token did not respond in 35 seconds. Please ensure your Android App or server2.py is running with Cloud Tunnel enabled.'
+        'message' => 'Cloud Tunnel Timeout: Connected signer did not respond within 12 seconds.'
     ]);
     exit;
 }
@@ -211,11 +233,19 @@ if (isset($_GET['action']) && $_GET['action'] === 'proxy_api') {
         $endpoint .= $sep . http_build_query($extraParams);
     }
     $targetUrl = $LOCAL_API_BASE . $endpoint;
+    $targetHost = strtolower(parse_url($targetUrl, PHP_URL_HOST) ?: '');
+    if (in_array($targetHost, ['127.0.0.1', 'localhost', '::1', '0.0.0.0'], true) ||
+        preg_match('/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/', $targetHost)) {
+        http_response_code(400);
+        header('Content-Type: application/json');
+        echo json_encode(['status' => 'error', 'message' => 'Local/LAN server IP must be accessed directly by your browser, not via remote hosting proxy.']);
+        exit;
+    }
 
     $ch = curl_init($targetUrl);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 12);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
     curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
     curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
@@ -260,48 +290,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'proxy_api') {
     curl_close($ch);
 
     if ($response === false || $httpCode === 0) {
-        if (strpos($targetUrl, 'https://') === 0) {
-            $fallbackUrl = 'http://' . substr($targetUrl, 8);
-            $chFallback = curl_init($fallbackUrl);
-            curl_setopt($chFallback, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($chFallback, CURLOPT_TIMEOUT, 15);
-            curl_setopt($chFallback, CURLOPT_CONNECTTIMEOUT, 5);
-            curl_setopt($chFallback, CURLOPT_FOLLOWLOCATION, true);
-            if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-                curl_setopt($chFallback, CURLOPT_POST, true);
-                if (!empty($postPayload)) {
-                    curl_setopt($chFallback, CURLOPT_POSTFIELDS, $postPayload);
-                }
-            }
-            if (!empty($headers)) {
-                curl_setopt($chFallback, CURLOPT_HTTPHEADER, $headers);
-            }
-            $fallbackResp = curl_exec($chFallback);
-            $fallbackCode = curl_getinfo($chFallback, CURLINFO_HTTP_CODE);
-            $fallbackType = curl_getinfo($chFallback, CURLINFO_CONTENT_TYPE);
-            curl_close($chFallback);
-            if ($fallbackResp !== false && $fallbackCode > 0) {
-                http_response_code($fallbackCode);
-                if ($fallbackType) header('Content-Type: ' . $fallbackType);
-                echo $fallbackResp;
-                exit;
-            }
-        }
-
-        // Automatic fallback to Web Server Cloud Tunnel if a tunnel client is online
-        $tunnelHb = $TUNNEL_BASE_DIR . '/default/heartbeat.txt';
-        if (file_exists($tunnelHb) && (time() - intval(trim(file_get_contents($tunnelHb)))) < 60) {
-            // Forward through tunnel push internally
-            $_GET['endpoint'] = $endpoint;
-            $_GET['tunnel_id'] = 'default';
-            // The tunnel_push handler can process this request directly
-            header('Location: Token.php?' . http_build_query(array_merge($_GET, ['action' => 'tunnel_push'])));
-            exit;
-        }
-
         http_response_code(502);
         header('Content-Type: application/json');
-        echo json_encode(['status' => 'error', 'message' => "Could not reach Signing Server at {$LOCAL_API_BASE}. Please check server is running and port 5000 is open, or use Cloud Tunnel."]);
+        echo json_encode(['status' => 'error', 'message' => "Could not reach remote Signing Server at {$LOCAL_API_BASE}."]);
         exit;
     }
 
@@ -312,26 +303,34 @@ if (isset($_GET['action']) && $_GET['action'] === 'proxy_api') {
 }
 
 // ====================================================================
-// DATABASE CONFIGURATION (Supports db.php with Fallback PDO)
+// LAZY DATABASE CONFIGURATION (Free Hosting Optimized - connects ONLY when license DB check runs)
 // ====================================================================
-if (file_exists(__DIR__ . '/db.php')) {
-    require_once __DIR__ . '/db.php';
-}
-
-if (!isset($pdo) || !$pdo) {
-    $db_host = 'sql302.ezyro.com';
-    $db_user = 'ezyro_37092101';
-    $db_pass = 'abhi@123';
-    $db_name = 'ezyro_37092101_fj';
-    try {
-        $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            PDO::ATTR_TIMEOUT => 5
-        ]);
-    } catch (Exception $e) {
-        $pdo = null;
+function get_license_pdo() {
+    static $cachedPdo = false;
+    if ($cachedPdo !== false) {
+        return $cachedPdo;
     }
+    $pdo = null;
+    if (file_exists(__DIR__ . '/db.php')) {
+        require_once __DIR__ . '/db.php';
+    }
+    if (!isset($pdo) || !$pdo) {
+        $db_host = 'sql302.ezyro.com';
+        $db_user = 'ezyro_37092101';
+        $db_pass = 'abhi@123';
+        $db_name = 'ezyro_37092101_fj';
+        try {
+            $pdo = new PDO("mysql:host=$db_host;dbname=$db_name;charset=utf8mb4", $db_user, $db_pass, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_TIMEOUT => 4
+            ]);
+        } catch (Exception $e) {
+            $pdo = null;
+        }
+    }
+    $cachedPdo = $pdo;
+    return $cachedPdo;
 }
 
 // ====================================================================
@@ -352,6 +351,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'browser_sync') {
     }
 
     try {
+        $pdo = get_license_pdo();
         if (!$pdo) {
             header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=error');
             exit;
@@ -429,6 +429,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'verify_license') {
     }
 
     try {
+        $pdo = get_license_pdo();
         if (!$pdo) {
             echo json_encode(['status' => 'error', 'message' => 'Database Error']);
             exit;
@@ -501,6 +502,7 @@ if (isset($_REQUEST['key'])) {
     }
 
     try {
+        $pdo = get_license_pdo();
         if (!$pdo) {
             header('Location: ' . $LOCAL_API_BASE . '/api/activate_callback?status=error&message=' . urlencode('Database Error: Could not connect to database'));
             exit;
@@ -565,41 +567,31 @@ if (isset($_REQUEST['key'])) {
 }
 
 // ====================================================================
-// 4. AJAX ENDPOINT: FETCH LATEST VERSION METADATA FROM GITHUB
+// 4. AJAX ENDPOINT: FETCH LATEST VERSION METADATA (CACHED 5 MIN FOR FREE HOSTING)
 // ====================================================================
 if (isset($_GET['action']) && $_GET['action'] === 'get_latest_version') {
     header('Content-Type: application/json');
-    $version_urls = [
-        'https://raw.githubusercontent.com/a-b-infotech/signer/main/version.json',
-        'https://github.com/a-b-infotech/signer/raw/main/version.json',
-        'https://github.com/a-b-infotech/signer/blob/main/version.json?raw=true'
-    ];
-    $data = null;
-    foreach ($version_urls as $vurl) {
-        $ctx = stream_context_create([
-            'http' => [
-                'timeout' => 5,
-                'header' => "User-Agent: ABInfoSigner-Web/2.2.0\r\nAccept: application/json\r\n"
-            ],
-            'ssl' => [
-                'verify_peer' => false,
-                'verify_peer_name' => false
-            ]
-        ]);
-        $v_content = @file_get_contents($vurl, false, $ctx);
-        if ($v_content) {
-            $parsed = @json_decode($v_content, true);
-            if ($parsed && isset($parsed['version'])) {
-                $data = $parsed;
-                break;
-            }
+    $cacheFile = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'abinfo_ver_cache.json';
+    if (file_exists($cacheFile) && (time() - @filemtime($cacheFile)) < 300) {
+        $cached = @file_get_contents($cacheFile);
+        if ($cached) {
+            echo $cached;
+            exit;
         }
     }
-    if ($data) {
-        echo json_encode($data);
+    $ctx = stream_context_create([
+        'http' => ['timeout' => 2.5, 'header' => "User-Agent: ABInfoSigner-Web/2.2.1\r\nAccept: application/json\r\n"],
+        'ssl' => ['verify_peer' => false, 'verify_peer_name' => false]
+    ]);
+    $v_content = @file_get_contents('https://raw.githubusercontent.com/a-b-infotech/signer/main/version.json', false, $ctx);
+    $parsed = $v_content ? @json_decode($v_content, true) : null;
+    if ($parsed && isset($parsed['version'])) {
+        $outJson = json_encode($parsed);
+        @file_put_contents($cacheFile, $outJson);
+        echo $outJson;
     } else {
         echo json_encode([
-            'version' => '2.2.0',
+            'version' => '2.2.1',
             'release_date' => date('Y-m-d'),
             'download_url' => 'https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Windows_Setup.exe'
         ]);
@@ -1940,55 +1932,90 @@ if (fileInput) {
      CLIENT-SIDE JS: HELPER FOR LOCAL SERVER URL & SETTINGS
      ==================================================================== -->
 <script>
-// Get correctly formatted Local API Server URL dynamically
+// Get correctly formatted Local API Server URL dynamically (HTTP for local/LAN by default)
+function getServerBaseIp() {
+    let raw = (localStorage.getItem('abinfo_server_ip') || '127.0.0.1').trim();
+    return raw || '127.0.0.1';
+}
+
+function isLocalServerTarget(rawIp) {
+    const s = (rawIp || '').toLowerCase();
+    return !s || s === '127.0.0.1' || s === 'localhost' || s.startsWith('http://127.0.0.1') ||
+        s.startsWith('http://localhost') || s.startsWith('127.0.0.1:') || s.startsWith('localhost:');
+}
+
 function getLocalServerUrl() {
-    let raw = localStorage.getItem('abinfo_server_ip') || '127.0.0.1';
-    raw = raw.trim();
-    if (!raw) raw = '127.0.0.1';
+    let raw = getServerBaseIp();
     if (raw.startsWith('http://') || raw.startsWith('https://')) {
         return raw.replace(/\/+$/, '');
     }
     if (raw.includes(':')) {
-        return ('https://' + raw).replace(/\/+$/, '');
+        return ('http://' + raw).replace(/\/+$/, '');
     }
-    return `https://${raw}:5000`;
+    return `http://${raw}:5000`;
 }
 
-// Resilient API caller supporting Localhost, Local Wi-Fi & WAN Global IP (Transparent Proxy & Cloud Tunnel Fallbacks)
+// Lightweight direct browser-first API caller (zero hosting overhead on localhost)
 async function callSignerApi(endpoint, options = {}) {
-    // 1. Try Direct Fetch (if on same machine or HTTP)
-    try {
-        const directUrl = `${getLocalServerUrl()}${endpoint}`;
-        const controller = new AbortController();
-        const timeoutMs = options.timeout || 3000;
-        const tid = setTimeout(() => controller.abort(), timeoutMs);
-        const directOptions = Object.assign({}, options, { signal: controller.signal, mode: 'cors' });
-        delete directOptions.timeout;
-        const res = await fetch(directUrl, directOptions);
-        clearTimeout(tid);
-        if (res.ok) return res;
-    } catch (directErr) {
-        // Direct browser fetch failed (Mixed content HTTPS->HTTP, Self-Signed Cert, or Remote)
+    const timeoutMs = options.timeout || 2500;
+    const rawIp = getServerBaseIp();
+    const isLocal = isLocalServerTarget(rawIp);
+    const urls = [`${getLocalServerUrl()}${endpoint}`];
+    if (isLocal) {
+        const alt = urls[0].includes('127.0.0.1')
+            ? urls[0].replace('127.0.0.1', 'localhost')
+            : urls[0].replace('localhost', '127.0.0.1');
+        if (alt !== urls[0]) urls.push(alt);
     }
 
-    // 2. Transparent Server-Side Proxy Fallback (Bypasses browser SSL & CORS restrictions)
-    try {
-        const proxyUrl = `Token.php?action=proxy_api&endpoint=${encodeURIComponent(endpoint)}`;
-        const proxyOptions = Object.assign({}, options);
-        delete proxyOptions.timeout;
-        const res = await fetch(proxyUrl, proxyOptions);
-        if (res.ok) return res;
-    } catch (proxyErr) {}
-
-    // 3. Web Server Cloud Tunnel Fallback (Zero Port Forwarding / Remote Token Relay)
-    try {
-        const tunnelUrl = `Token.php?action=tunnel_push&endpoint=${encodeURIComponent(endpoint)}`;
-        const tunnelOptions = Object.assign({}, options);
-        delete tunnelOptions.timeout;
-        return await fetch(tunnelUrl, tunnelOptions);
-    } catch (tunnelErr) {
-        throw tunnelErr;
+    let lastErr = null;
+    for (const directUrl of urls) {
+        try {
+            const controller = new AbortController();
+            const tid = setTimeout(() => controller.abort(), timeoutMs);
+            const directOptions = Object.assign({}, options, { signal: controller.signal, mode: 'cors' });
+            delete directOptions.timeout;
+            delete directOptions.directOnly;
+            const res = await fetch(directUrl, directOptions);
+            clearTimeout(tid);
+            if (res && res.ok) return res;
+        } catch (err) {
+            lastErr = err;
+        }
     }
+
+    if (options.directOnly) {
+        throw lastErr || new Error('Local server offline');
+    }
+
+    // Remote proxy ONLY for non-local/non-LAN public endpoints
+    if (!isLocal && !/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(rawIp.replace(/^https?:\/\//i, ''))) {
+        try {
+            const proxyUrl = `Token.php?action=proxy_api&endpoint=${encodeURIComponent(endpoint)}`;
+            const proxyOptions = Object.assign({}, options);
+            delete proxyOptions.timeout;
+            delete proxyOptions.directOnly;
+            const res = await fetch(proxyUrl, proxyOptions);
+            if (res && res.ok) return res;
+        } catch (proxyErr) {}
+    }
+
+    // Cloud tunnel fallback ONLY if tunnel heartbeat is currently active
+    try {
+        const ts = await fetch('Token.php?action=tunnel_status');
+        if (ts && ts.ok) {
+            const tj = await ts.json();
+            if (tj && tj.online) {
+                const tunnelUrl = `Token.php?action=tunnel_push&endpoint=${encodeURIComponent(endpoint)}`;
+                const tunnelOptions = Object.assign({}, options);
+                delete tunnelOptions.timeout;
+                delete tunnelOptions.directOnly;
+                return await fetch(tunnelUrl, tunnelOptions);
+            }
+        }
+    } catch (tunnelErr) {}
+
+    throw lastErr || new Error('Local signing server offline');
 }
 
 // Settings Modal Logic
@@ -2717,6 +2744,30 @@ let latestGithubVersion = null;
 
 async function fetchLatestGithubVersion() {
     try {
+        const cached = sessionStorage.getItem('abinfo_latest_ver_v1');
+        if (cached) {
+            const parsed = JSON.parse(cached);
+            if (parsed && parsed.v && (Date.now() - parsed.ts) < 600000) {
+                latestGithubVersion = parsed.v;
+                return latestGithubVersion;
+            }
+        }
+    } catch (e) {}
+
+    // Fetch raw GitHub JSON directly from browser first (zero PHP load on free hosting)
+    try {
+        const r2 = await fetch('https://raw.githubusercontent.com/a-b-infotech/signer/main/version.json');
+        if (r2.ok) {
+            const d2 = await r2.json();
+            if (d2 && d2.version) {
+                latestGithubVersion = d2.version;
+                try { sessionStorage.setItem('abinfo_latest_ver_v1', JSON.stringify({ v: d2.version, ts: Date.now() })); } catch (e) {}
+                return latestGithubVersion;
+            }
+        }
+    } catch (e2) {}
+
+    try {
         const res = await fetch('?action=get_latest_version');
         if (res.ok) {
             const data = await res.json();
@@ -2727,21 +2778,12 @@ async function fetchLatestGithubVersion() {
         }
     } catch (e) {}
 
-    try {
-        const r2 = await fetch('https://raw.githubusercontent.com/a-b-infotech/signer/main/version.json');
-        if (r2.ok) {
-            const d2 = await r2.json();
-            if (d2 && d2.version) {
-                latestGithubVersion = d2.version;
-                return latestGithubVersion;
-            }
-        }
-    } catch (e2) {}
-
-    return '2.2.0';
+    return '2.2.1';
 }
 
 let userDismissedOfflineModal = false;
+let _checkingServer = false;
+const _verifiedKeyCache = {};
 
 window.openOfflineModal = function() {
     userDismissedOfflineModal = false;
@@ -2756,28 +2798,32 @@ window.closeOfflineModal = function() {
 };
 
 async function checkBackgroundServer() {
+    if (_checkingServer) return;
+    _checkingServer = true;
     const pill = document.getElementById('serverStatusPill');
     const pillText = document.getElementById('serverStatusText');
     const licensePill = document.getElementById('licensePill');
     const licenseTierText = document.getElementById('licenseTierText');
+    const baseIp = getServerBaseIp();
 
     try {
-        let res = await callSignerApi('/api/health', { timeout: 3500 });
+        let res = await callSignerApi('/api/health', { timeout: 2500, directOnly: true });
         if (res && res.ok) {
             document.getElementById('offline-overlay').style.display = 'none';
             const upOff = document.getElementById('uploadOfflineBanner');
             if (upOff) upOff.style.display = 'none';
             const data = await res.json();
-            
+
             pill.className = 'status-pill';
-            pillText.textContent = `Local Server: RUNNING (v${data.version || '2.2.0'})`;
+            pillText.textContent = isLocalServerTarget(baseIp)
+                ? `Local Server: RUNNING (v${data.version || '2.2.1'})`
+                : `Server (${baseIp}): RUNNING (v${data.version || '2.2.1'})`;
 
             if (data.tier) {
                 licensePill.style.display = 'inline-flex';
                 licenseTierText.textContent = data.tier.toUpperCase() + (data.demo ? ' (DEMO)' : ' SUITE');
             }
 
-            // Check version against GitHub version.json
             if (!latestGithubVersion) {
                 await fetchLatestGithubVersion();
             }
@@ -2797,16 +2843,21 @@ async function checkBackgroundServer() {
             updateTrialVisuals(isServerDemo);
 
             if (!isServerDemo) {
-                // Verify license expiration in DB
-                const formData = new FormData();
-                formData.append('key', data.key || '');
-
+                const licKey = data.key || '';
+                const cached = _verifiedKeyCache[licKey];
                 let verifyData = { status: 'active' };
-                try {
-                    const verifyRes = await fetch('?action=verify_license', { method: 'POST', body: formData });
-                    verifyData = await verifyRes.json();
-                } catch (ve) {
-                    verifyData = { status: 'active' };
+                if (cached && (Date.now() - cached.ts) < 300000) {
+                    verifyData = cached.data;
+                } else {
+                    const formData = new FormData();
+                    formData.append('key', licKey);
+                    try {
+                        const verifyRes = await fetch('?action=verify_license', { method: 'POST', body: formData });
+                        verifyData = await verifyRes.json();
+                        _verifiedKeyCache[licKey] = { data: verifyData, ts: Date.now() };
+                    } catch (ve) {
+                        verifyData = { status: 'active' };
+                    }
                 }
 
                 if (verifyData.status === 'expired') {
@@ -2822,7 +2873,7 @@ async function checkBackgroundServer() {
         }
     } catch (e) {
         if (pill) pill.className = 'status-pill offline';
-        if (pillText) pillText.textContent = 'Local Server: OFFLINE';
+        if (pillText) pillText.textContent = isLocalServerTarget(baseIp) ? 'Local Server: OFFLINE' : `Server (${baseIp}): OFFLINE`;
         if (!userDismissedOfflineModal) {
             const offModal = document.getElementById('offline-overlay');
             if (offModal) offModal.style.display = 'flex';
@@ -2831,13 +2882,15 @@ async function checkBackgroundServer() {
         if (upOff) upOff.style.display = 'block';
         const updModal = document.getElementById('update-overlay');
         if (updModal) updModal.style.display = 'none';
+    } finally {
+        _checkingServer = false;
     }
 }
 
-// Immediate execution so offline modal & version check trigger without delay
+// Immediate execution + lightweight 5s interval (zero PHP requests on localhost)
 checkBackgroundServer();
 fetchLatestGithubVersion();
-setInterval(checkBackgroundServer, 2500);
+setInterval(checkBackgroundServer, 5000);
 </script>
 </body>
 </html>
