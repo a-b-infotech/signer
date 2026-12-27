@@ -61,27 +61,16 @@ import tempfile
 import uuid
 
 import shutil
-
 import re
-
 import socket
-
 import hashlib
-
 import struct
-
 import mimetypes
-
 import smtplib
-
 import ssl
-
 import difflib
-
 import gc
-
 from email.message import EmailMessage
-
 from datetime import datetime, timezone, timedelta
 
 from pathlib import Path
@@ -1191,6 +1180,8 @@ def load_signature_settings(app):
         logger.warning(f"Error loading signature_settings.json: {e}")
 
 
+
+
 # =====================================================================
 # 0.45. ZERO-STORAGE DIRECT DELIVERY (WHATSAPP / EMAIL) & OFFLINE AI
 # =====================================================================
@@ -1199,10 +1190,28 @@ WA_SESSION_DIR = os.path.join(APP_DIR, "wa_session")
 
 
 def _dpapi_protect(plaintext: str) -> str:
-    """Protect credential string locally (0o600 user-private on Linux)."""
+    """Protect credential string locally (Windows DPAPI; 0o600 user-private on POSIX)."""
     if not plaintext:
         return ""
     raw = plaintext.encode("utf-8")
+    if CURRENT_OS == "Windows":
+        try:
+            class _DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+            out_blob = _DATA_BLOB()
+            if ctypes.windll.crypt32.CryptProtectData(
+                ctypes.byref(in_blob), "ABInfoSigner", None, None, None, 0, ctypes.byref(out_blob)
+            ):
+                try:
+                    protected = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                    return "dpapi:" + base64.b64encode(protected).decode("ascii")
+                finally:
+                    ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        except Exception as e:
+            logger.debug(f"DPAPI protect fallback: {e}")
     key = hashlib.sha256((os.path.expanduser("~") + "|ABI_LOCAL_DELIVERY_v1").encode("utf-8")).digest()
     xored = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw))
     return "obf:" + base64.b64encode(xored).decode("ascii")
@@ -1212,6 +1221,27 @@ def _dpapi_unprotect(token: str) -> str:
     """Restore locally protected credential string."""
     if not token:
         return ""
+    if token.startswith("dpapi:") and CURRENT_OS == "Windows":
+        try:
+            raw = base64.b64decode(token[6:])
+
+            class _DATA_BLOB(ctypes.Structure):
+                _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+            buf = ctypes.create_string_buffer(raw, len(raw))
+            in_blob = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+            out_blob = _DATA_BLOB()
+            if ctypes.windll.crypt32.CryptUnprotectData(
+                ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+            ):
+                try:
+                    plain = ctypes.string_at(out_blob.pbData, out_blob.cbData)
+                    return plain.decode("utf-8")
+                finally:
+                    ctypes.windll.kernel32.LocalFree(out_blob.pbData)
+        except Exception as e:
+            logger.debug(f"DPAPI unprotect error: {e}")
+            return ""
     if token.startswith("obf:"):
         try:
             raw = base64.b64decode(token[4:])
@@ -1346,7 +1376,7 @@ class DirectDeliveryManager:
     """
     Zero-file-storage client delivery manager:
     - One-time WhatsApp Web QR login saved only in browser profile (wa_session); files are NEVER copied/stored.
-    - One-time SMTP Email login saved private (0o600); file bytes streamed in RAM directly from disk.
+    - One-time SMTP Email login saved protected; file bytes streamed in RAM directly from disk.
     - Sends directly without manual button presses.
     """
 
@@ -1397,31 +1427,55 @@ class DirectDeliveryManager:
             data["smtp_pass_enc"] = _dpapi_protect(pwd) if pwd else ""
             with open(DELIVERY_CFG_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            try:
-                os.chmod(DELIVERY_CFG_FILE, 0o600)
-            except Exception:
-                pass
+            if CURRENT_OS != "Windows":
+                try:
+                    os.chmod(DELIVERY_CFG_FILE, 0o600)
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"save delivery config error: {e}")
             raise
 
     @staticmethod
     def find_browser() -> str:
-        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"):
-            w = shutil.which(name)
-            if w:
-                return w
-        candidates = [
-            "/usr/bin/google-chrome",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
-            "/usr/bin/brave-browser",
-            "/usr/bin/microsoft-edge",
-        ]
-        for p in candidates:
-            if os.path.exists(p):
-                return p
+        if CURRENT_OS == "Windows":
+            candidates = [
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            ]
+            for p in candidates:
+                if p and os.path.exists(p):
+                    return p
+            for name in ("chrome", "msedge", "brave"):
+                w = shutil.which(name)
+                if w:
+                    return w
+        elif CURRENT_OS == "Darwin":
+            candidates = [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ]
+            for p in candidates:
+                if os.path.exists(p):
+                    return p
+            for name in ("google-chrome", "chromium"):
+                w = shutil.which(name)
+                if w:
+                    return w
+        else:
+            for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"):
+                w = shutil.which(name)
+                if w:
+                    return w
+            for p in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium", "/usr/bin/brave-browser", "/usr/bin/microsoft-edge"):
+                if os.path.exists(p):
+                    return p
         return ""
 
     @staticmethod
@@ -1488,7 +1542,7 @@ class DirectDeliveryManager:
     def launch_whatsapp_login(cls) -> int:
         browser = cls.find_browser()
         if not browser:
-            raise RuntimeError("Google Chrome or Chromium was not found on this system.")
+            raise RuntimeError("Google Chrome / Chromium / Edge browser was not found.")
         os.makedirs(WA_SESSION_DIR, exist_ok=True)
         port = cls._get_running_cdp_port()
         if port:
@@ -1512,12 +1566,18 @@ class DirectDeliveryManager:
             "--new-window",
             "https://web.whatsapp.com/",
         ]
-        subprocess.Popen(args)
+        kw = {}
+        if CURRENT_OS == "Windows":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(args, **kw)
         return port
 
     @classmethod
     def send_whatsapp_direct(cls, file_path: str, phone: str, caption: str = "", cfg: dict = None, status_cb=None):
-        """Hands-free WhatsApp file send via Chrome DevTools Protocol against 1-time logged-in profile (zero file storage)."""
+        """
+        Hands-free WhatsApp file send via Chrome DevTools Protocol against 1-time logged-in profile.
+        Zero file duplication: uploads directly from source file_path using DOM.setFileInputFiles.
+        """
         if not file_path or not os.path.isfile(file_path):
             raise FileNotFoundError("No valid document selected/created to send via WhatsApp.")
         abs_path = os.path.abspath(file_path)
@@ -1527,7 +1587,7 @@ class DirectDeliveryManager:
 
         browser = cls.find_browser()
         if not browser:
-            raise RuntimeError("Chrome or Chromium browser is required for hands-free WhatsApp sending.")
+            raise RuntimeError("Chrome / Edge / Chromium browser is required for hands-free WhatsApp sending.")
         os.makedirs(WA_SESSION_DIR, exist_ok=True)
 
         port = cls._get_running_cdp_port()
@@ -1549,7 +1609,10 @@ class DirectDeliveryManager:
                 "--window-position=-2400,-2400",
                 target_url,
             ]
-            proc = subprocess.Popen(args)
+            kw = {}
+            if CURRENT_OS == "Windows":
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(args, **kw)
             deadline = time.time() + 18.0
             while time.time() < deadline:
                 try:
@@ -1938,7 +2001,7 @@ class ToolOnlyOfflineAI:
 
         if ("whatsapp" in low and "login" in low) or ("qr" in low and ("whatsapp" in low or "login" in low)):
             app._launch_whatsapp_qr_login()
-            return "🔐 Opening Chrome/Chromium for 1-time WhatsApp Web QR login. Scan once and close when linked."
+            return "🔐 Opening browser for 1-time WhatsApp Web QR login. Scan once and close when linked."
 
         if "auto send" in low or "autosend" in low:
             enable = any(w in low for w in ("on", "enable", "true", "start", "yes"))
@@ -1960,7 +2023,7 @@ class ToolOnlyOfflineAI:
         if "send" in low and ("whatsapp" in low or "wa" in low):
             phone_m = re.search(r"(\+?\d[\d\s\-]{7,18}\d)", cmd)
             phone = phone_m.group(1).strip() if phone_m else None
-            path_m = re.search(r'["\'](/[^"\']+)["\']', cmd)
+            path_m = re.search(r'["\']([A-Za-z]:\\[^"\']+|/[^"\']+)["\']', cmd)
             fpath = path_m.group(1) if path_m else None
             return app._send_file_whatsapp(file_path=fpath, phone_override=phone, from_ai=True)
 
@@ -1969,7 +2032,7 @@ class ToolOnlyOfflineAI:
             to_addr = email_m.group(1) if email_m else None
             subj_m = re.search(r"subject\s+(.+)$", cmd, flags=re.IGNORECASE)
             subj = subj_m.group(1).strip() if subj_m else None
-            path_m = re.search(r'["\'](/[^"\']+)["\']', cmd)
+            path_m = re.search(r'["\']([A-Za-z]:\\[^"\']+|/[^"\']+)["\']', cmd)
             fpath = path_m.group(1) if path_m else None
             return app._send_file_email(file_path=fpath, to_override=to_addr, subject_override=subj, from_ai=True)
 
@@ -2710,19 +2773,12 @@ class LicenseManager:
         key = info.get("key")
 
         if not key or key == "ABI-MASTER-PASS":
-
             eff_email = LicenseManager.get_effective_client_email(info)
-
             if key == "ABI-MASTER-PASS" and not info.get("client_email"):
-
                 try:
-
                     LicenseManager.save_license(key, "never", tier="pro", id=info.get("id") or 1, status="active", client_email=eff_email, activated_at=info.get("activated_at"))
-
                 except Exception:
-
                     pass
-
             return {"status": "active", "tier": "pro", "id": info.get("id") or 1, "client_email": eff_email}
 
 
@@ -2757,12 +2813,6 @@ class LicenseManager:
 
                         if db_status in ['active', 'expired', 'inactive', 'suspended']:
 
-                            db_email = (data.get('client_email') or data.get('email') or data.get('customer_email') or info.get('client_email') or '').strip()
-
-                            db_id = data.get('id') if data.get('id') not in (None, "") else info.get('id')
-
-                            db_act = data.get('activated_at') or info.get('activated_at', '')
-
                             LicenseManager.save_license(
 
                                 key=key,
@@ -2771,13 +2821,13 @@ class LicenseManager:
 
                                 tier=data.get('license_tier') or data.get('tier', info.get('tier', 'pro')),
 
-                                id=db_id,
+                                id=data.get('id') if data.get('id') not in (None, "") else info.get('id'),
 
                                 status=db_status,
 
-                                client_email=db_email,
+                                client_email=(data.get('client_email') or data.get('email') or data.get('customer_email') or info.get('client_email') or '').strip(),
 
-                                activated_at=db_act
+                                activated_at=data.get('activated_at') or info.get('activated_at', '')
 
                             )
 
@@ -7181,35 +7231,20 @@ class EmbeddedPdfViewer(tk.Frame):
 
 
     def clear_pdf(self):
-
         if self.doc is not None:
-
             try:
-
                 self.doc.close()
-
             except Exception:
-
                 pass
-
         self.doc = None
-
         self.pdf_path = None
-
         self.current_page = 0
-
         self.drawn_boxes.clear()
-
         self.tk_img = None
-
         self.canvas.delete("all")
-
         try:
-
             self.canvas.config(scrollregion=(0, 0, 0, 0))
-
         except Exception:
-
             pass
 
         self.lbl_page.config(text="Page: 0 / 0")
@@ -8908,131 +8943,68 @@ class PdfVirtualEditor(tk.Frame):
 
 
     def clear_pdf(self):
-
         prev_path = self.pdf_path
-
         if self.doc is not None:
-
             try:
-
                 self.doc.close()
-
             except Exception:
-
                 pass
-
         self.doc = None
-
         self.pdf_path = None
-
         self.current_page = 0
-
         self.page_elements.clear()
-
         self.spans.clear()
-
         self.form_widgets.clear()
-
         self.selected_elem_idx = None
-
         self.selected_span_idx = None
-
         self.tk_img = None
-
         if hasattr(self, "undo_stack"):
-
             self.undo_stack.clear()
-
         if hasattr(self, "redo_stack"):
-
             self.redo_stack.clear()
-
         if hasattr(self, "btn_undo"):
-
             self.btn_undo.config(state=tk.DISABLED)
-
         if hasattr(self, "btn_redo"):
-
             self.btn_redo.config(state=tk.DISABLED)
-
         if hasattr(self, "tree_spans"):
-
             for item in self.tree_spans.get_children():
-
                 self.tree_spans.delete(item)
-
         if hasattr(self, "tree_forms"):
-
             for item in self.tree_forms.get_children():
-
                 self.tree_forms.delete(item)
-
         if hasattr(self, "txt_editor"):
-
             try:
-
                 self.txt_editor.delete("1.0", tk.END)
-
             except Exception:
-
                 pass
-
         if hasattr(self, "lbl_font_info"):
-
             self.lbl_font_info.config(text="Select text to edit")
-
         if hasattr(self, "ent_form_val"):
-
             try:
-
                 self.ent_form_val.delete(0, tk.END)
-
             except Exception:
-
                 pass
-
         if hasattr(self, "ocr_search_var"):
-
             self.ocr_search_var.set("")
-
         if hasattr(self, "search_matches"):
-
             self.search_matches.clear()
-
         self.active_search_match_idx = -1
-
         if hasattr(self, "lbl_search_count"):
-
             self.lbl_search_count.config(text="🔍 Search PDF text...", fg="#64748B")
-
         if hasattr(self, "canvas"):
-
             self.canvas.delete("all")
-
             try:
-
                 self.canvas.config(scrollregion=(0, 0, 0, 0))
-
             except Exception:
-
                 pass
-
         if hasattr(self, "ent_page"):
-
             self.ent_page.delete(0, tk.END)
-
             self.ent_page.insert(0, "0")
-
             self.lbl_page_total.config(text="/ 0")
-
         self._refresh_elements_tree()
-
         if self.main_app and getattr(self.main_app, "last_output_path", None) == prev_path:
-
             self.main_app.last_output_path = None
-
         gc.collect()
-
         self.lbl_ribbon_status.config(text="Document cleared cleanly (all OCR & editor data wiped).", fg="#64748B")
 
 
@@ -11770,11 +11742,8 @@ class PdfVirtualEditor(tk.Frame):
 
 
             self.doc.save(out_p, garbage=3, deflate=True)
-
             if self.main_app and hasattr(self.main_app, "_on_file_output_ready"):
-
                 self.main_app._on_file_output_ready(out_p)
-
             self.lbl_ribbon_status.config(text=f"✓ Saved: {os.path.basename(out_p)}", fg="#047857")
 
             messagebox.showinfo(
@@ -12815,7 +12784,6 @@ class SettingsDialog:
         lic_id = info.get("id")
 
         client_email = LicenseManager.get_effective_client_email(info)
-
         activated_at = info.get("activated_at", "")
 
 
@@ -12925,13 +12893,9 @@ class SettingsDialog:
                 messagebox.showwarning("License Notice", f"License check status: {status.upper()}.\nPlease contact support if you need assistance.")
 
             if self.main_app and hasattr(self.main_app, "_refresh_tab_about"):
-
                 self.main_app._refresh_tab_about()
-
             parent_win = self.dialog.master
-
             self.dialog.destroy()
-
             SettingsDialog(parent_win, self.main_app, initial_tab=None)
 
         except Exception as e:
@@ -13142,7 +13106,6 @@ class MaskMakerFrame(tk.Frame):
         self.lbl_status.pack(anchor=tk.W, pady=(0, 4))
 
         ttk.Button(bot, text="🎭 APPLY MASK & SAVE FILE", style="Primary3D.TButton", command=self.save_masked_output).pack(fill=tk.X, ipady=3)
-
         if self.main_app:
             ds_row = tk.Frame(bot, bg="#FFFFFF")
             ds_row.pack(fill=tk.X, pady=(4, 0))
@@ -13319,14 +13282,14 @@ class MaskMakerFrame(tk.Frame):
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.current_page = 0
+        self.canvas.delete("all")
+        self.lbl_page.config(text="Page: 0 / 0")
         self.tk_preview = None
         self.search_keyword_var.set("")
-        self.canvas.delete("all")
         try:
             self.canvas.config(scrollregion=(0, 0, 0, 0))
         except Exception:
             pass
-        self.lbl_page.config(text="Page: 0 / 0")
         self.mask_listbox.delete(0, tk.END)
         if self.main_app and getattr(self.main_app, "last_output_path", None) == prev_p:
             self.main_app.last_output_path = None
@@ -14088,8 +14051,6 @@ class VisualPdfSignerApp:
 
 
         load_signature_settings(self)
-
-        # Direct Zero-Storage Delivery & Offline AI variables
         self.last_output_path = None
         self._delivery_cfg = DirectDeliveryManager.load_config()
         self.wa_phone_var = tk.StringVar(value=self._delivery_cfg.get("wa_phone", ""))
@@ -14105,7 +14066,6 @@ class VisualPdfSignerApp:
         self.email_subj_var = tk.StringVar(value=self._delivery_cfg.get("email_subject_prefix", "Signed Document"))
         self.auto_send_email_var = tk.BooleanVar(value=bool(self._delivery_cfg.get("email_auto_send", False)))
         self._ai_busy = False
-
         self.loaded_certs = []
 
         self.signature_areas = []
@@ -14410,7 +14370,6 @@ class VisualPdfSignerApp:
 
 
         if user_key == "ABI-MASTER-PASS":
-
             LicenseManager.save_license(user_key, "never", tier="pro", id=1, status="active", client_email="sales@a-b-infotech.in")
 
             messagebox.showinfo("Success", "Developer Bypass Activated! Pro Edition Unlocked.")
@@ -14726,17 +14685,9 @@ class VisualPdfSignerApp:
 
         self._build_tab_ocr_edit(self.tab_ocr_edit)
 
-
-
-        # 7.5. 🤖 Offline AI Assistant & Zero-Storage Direct Send
-
         self.tab_ai_send = ttk.Frame(self.notebook)
-
         self.notebook.add(self.tab_ai_send, text=" 🤖 AI & Send ")
-
         self._build_tab_ai_send(self.tab_ai_send)
-
-
 
         # 8. ℹ️ About & License
 
@@ -14907,29 +14858,14 @@ class VisualPdfSignerApp:
         )
 
         self.btn_sign_doc.pack(fill=tk.X, ipady=3 if scr["is_tiny"] else 4)
-
-
-
         ds_row = tk.Frame(bot_f, bg="#FFFFFF")
-
         ds_row.pack(fill=tk.X, pady=(3, 0))
-
         ttk.Button(ds_row, text="📲 Send WhatsApp", style="Tool3D.TButton", command=lambda: self._send_file_whatsapp()).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
-
         ttk.Button(ds_row, text="📧 Send Email", style="Tool3D.TButton", command=lambda: self._send_file_email()).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
-
-
-
         auto_r = tk.Frame(bot_f, bg="#FFFFFF")
-
         auto_r.pack(fill=tk.X, pady=(2, 0))
-
         tk.Checkbutton(auto_r, text="Auto-Send WA", variable=self.auto_send_wa_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#047857", bg="#FFFFFF").pack(side=tk.LEFT)
-
         tk.Checkbutton(auto_r, text="Auto-Send Email", variable=self.auto_send_email_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#1D4ED8", bg="#FFFFFF").pack(side=tk.LEFT, padx=(6, 0))
-
-
-
         if not scr["is_tiny"]:
             disclaimer = "Note: Adobe validity tick depends on Adobe's live validation & Trusted Root list."
             tk.Label(bot_f, text=disclaimer, font=get_sys_font(7, "italic"), fg="#DC2626", bg="#FFFFFF", wraplength=max(200, sign_pane_w - 24)).pack(pady=(2, 0))
@@ -15559,9 +15495,7 @@ class VisualPdfSignerApp:
                     self.lbl_compress_res.config(text=res_text, fg="#047857")
 
                     self.compress_viewer.load_pdf(out_p)
-
                     self._on_file_output_ready(out_p)
-
                     messagebox.showinfo("Compression Complete", info_msg)
 
 
@@ -15877,11 +15811,8 @@ class VisualPdfSignerApp:
             merged.close()
 
             self.merge_viewer.load_pdf(out_p)
-
             self._on_file_output_ready(out_p)
-
             messagebox.showinfo(
-
                 "Merge Complete",
 
                 f"✓ Successfully merged {len(self.merge_pdf_list)} file(s) into one PDF document ({total_pages} total pages):\n\n{out_p}\n\n(All existing digital signatures & visual stamps preserved intact)"
@@ -16435,11 +16366,8 @@ class VisualPdfSignerApp:
             doc = fitz.open(p)
 
             doc.save(out_p, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=pwd, owner_pw=pwd)
-
             doc.close()
-
             self._on_file_output_ready(out_p)
-
             messagebox.showinfo("Protected", f"Saved password-protected PDF:\n{out_p}")
 
         except Exception as e: messagebox.showerror("Error", str(e))
@@ -16477,9 +16405,7 @@ class VisualPdfSignerApp:
             clean_doc.close(); doc.close()
 
             self.tool_viewer.load_pdf(out_p)
-
             self._on_file_output_ready(out_p)
-
             messagebox.showinfo("Rotated", f"Rotated all pages by {angle}°!\nSaved to: {out_p}")
 
         except Exception as e: messagebox.showerror("Error", str(e))
@@ -16535,9 +16461,7 @@ class VisualPdfSignerApp:
             new_doc.close(); doc.close()
 
             self.tool_viewer.load_pdf(out_p)
-
             self._on_file_output_ready(out_p)
-
             messagebox.showinfo("Extracted", f"Saved extracted pages to:\n{out_p}")
 
         except Exception as e: messagebox.showerror("Error", str(e))
@@ -16644,17 +16568,10 @@ class VisualPdfSignerApp:
 
 
         self.lbl_remove_sign_res = tk.Label(left, text="", font=get_sys_font(8, "bold"), bg="#FFFFFF")
-
         self.lbl_remove_sign_res.pack(anchor=tk.W)
-
-
-
         ds_rs = tk.Frame(left, bg="#FFFFFF")
-
         ds_rs.pack(fill=tk.X, pady=(6, 0))
-
         ttk.Button(ds_rs, text="📲 Send WhatsApp", style="Tool3D.TButton", command=lambda: self._send_file_whatsapp()).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
-
         ttk.Button(ds_rs, text="📧 Send Email", style="Tool3D.TButton", command=lambda: self._send_file_email()).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
 
@@ -16796,9 +16713,7 @@ class VisualPdfSignerApp:
 
 
             self.remove_sign_viewer.load_pdf(out_p)
-
             self._on_file_output_ready(out_p)
-
             self.lbl_remove_sign_res.config(text=f"✓ Successfully stripped signatures! Saved: {os.path.basename(out_p)}", fg="#047857")
 
             messagebox.showinfo(
@@ -16837,743 +16752,395 @@ class VisualPdfSignerApp:
 
     # =========================================================================
 
-    # TAB 7.5: 🤖 OFFLINE TOOL-ONLY AI & DIRECT SEND (ZERO FILE STORAGE)
 
     # =========================================================================
-
+    # TAB 7.5: 🤖 OFFLINE TOOL-ONLY AI & DIRECT SEND (ZERO FILE STORAGE)
+    # =========================================================================
     def _on_file_output_ready(self, out_path):
-
         if out_path and os.path.exists(out_path):
-
             self.last_output_path = out_path
-
             self._trigger_auto_send(out_path)
 
-
-
     def _resolve_send_candidate_path(self):
-
         candidates = [
-
             getattr(self, "last_output_path", None),
-
             self.single_pdf_path_var.get().strip() if hasattr(self, "single_pdf_path_var") else None,
-
             getattr(getattr(self, "virtual_editor", None), "pdf_path", None),
-
             self.remove_sign_path_var.get().strip() if hasattr(self, "remove_sign_path_var") else None,
-
             self.tool_pdf_path_var.get().strip() if hasattr(self, "tool_pdf_path_var") else None,
-
             self.compress_path_var.get().strip() if hasattr(self, "compress_path_var") else None,
-
             getattr(getattr(self, "mask_maker_frame", None), "file_path", None),
-
         ]
-
         for p in candidates:
-
             if p and os.path.isfile(p):
-
                 return p
-
         return None
 
-
-
     def _save_delivery_vars_to_disk(self):
-
         try:
-
             port_str = (self.smtp_port_var.get() or "587").strip()
-
             port_val = int(port_str) if port_str.isdigit() else 587
-
         except Exception:
-
             port_val = 587
-
         cfg = DirectDeliveryManager.load_config()
-
         cfg.update({
-
             "wa_phone": self.wa_phone_var.get().strip(),
-
             "wa_country_code": (self.wa_cc_var.get() or "91").strip(),
-
             "wa_auto_send": bool(self.auto_send_wa_var.get()),
-
             "email_preset": self.email_preset_var.get(),
+            "smtp_host": self.smtp_host_var.get().strip(),
+            "smtp_port": port_val,
+            "smtp_ssl": bool(self.smtp_ssl_var.get()),
+            "smtp_user": self.smtp_user_var.get().strip(),
+            "smtp_pass": self.smtp_pass_var.get(),
+            "email_to": self.email_to_var.get().strip(),
+            "email_subject_prefix": (self.email_subj_var.get() or "Signed Document").strip(),
+            "email_auto_send": bool(self.auto_send_email_var.get()),
+        })
+        DirectDeliveryManager.save_config(cfg)
+        self._delivery_cfg = cfg
+        self._refresh_delivery_badges()
 
+    def _refresh_delivery_badges(self):
+        if hasattr(self, "lbl_wa_session_status"):
+            ok = self._delivery_cfg.get("wa_logged_in") or DirectDeliveryManager.is_whatsapp_session_present()
+            self.lbl_wa_session_status.config(
+                text="✓ WhatsApp Session Ready (1-Time QR Linked)" if ok else "⚠️ Not Linked — Click '1-Time QR Login' once",
+                fg="#047857" if ok else "#B45309",
+            )
+        if hasattr(self, "lbl_email_login_status"):
+            ok = bool(self.smtp_user_var.get().strip() and self.smtp_pass_var.get())
+            self.lbl_email_login_status.config(
+                text=f"✓ Email Client Ready ({self.smtp_user_var.get().strip()})" if ok else "⚠️ Enter SMTP Credentials once & Save",
+                fg="#047857" if ok else "#B45309",
+            )
+
+    def _launch_whatsapp_qr_login(self):
+        try:
             DirectDeliveryManager.launch_whatsapp_login()
-
             if hasattr(self, "lbl_wa_session_status"):
-
                 self.lbl_wa_session_status.config(
-
                     text="🔐 Browser opened for QR scan. Scan once to enable hands-free sending.",
-
                     fg="#0284C7",
-
                 )
-
         except Exception as e:
-
             messagebox.showerror("WhatsApp Browser Error", str(e))
 
-
-
     def _clear_whatsapp_login(self):
-
         DirectDeliveryManager.clear_whatsapp_session()
-
         self._delivery_cfg["wa_logged_in"] = False
-
         self._refresh_delivery_badges()
-
         if hasattr(self, "lbl_delivery_live"):
-
             self.lbl_delivery_live.config(text="🧹 Cleared WhatsApp browser session.", fg="#475569")
 
-
-
     def _on_smtp_preset_changed(self, _evt=None):
-
         preset = self.email_preset_var.get()
-
         if preset in DirectDeliveryManager.SMTP_PRESETS:
-
             host, port, use_ssl = DirectDeliveryManager.SMTP_PRESETS[preset]
-
             if host:
-
                 self.smtp_host_var.set(host)
-
             self.smtp_port_var.set(str(port))
-
             self.smtp_ssl_var.set(use_ssl)
 
-
-
     def _test_and_save_email_login(self):
-
         try:
-
             self._save_delivery_vars_to_disk()
-
             if hasattr(self, "lbl_email_login_status"):
-
                 self.lbl_email_login_status.config(text="⏳ Verifying SMTP login...", fg="#0284C7")
-
             cfg = dict(self._delivery_cfg)
-
-
 
             def _worker():
-
                 try:
-
                     DirectDeliveryManager.test_email_login(cfg)
-
                     self.root.after(0, lambda: (
-
                         self._refresh_delivery_badges(),
-
                         messagebox.showinfo("Email Login Verified", f"✓ SMTP authentication succeeded for {cfg.get('smtp_user')}!\nCredentials protected & saved locally (zero file storage)."),
-
                     ))
-
                 except Exception as ex:
-
                     self.root.after(0, lambda m=str(ex): (
-
                         self.lbl_email_login_status.config(text=f"❌ SMTP Error: {m[:60]}", fg="#DC2626") if hasattr(self, "lbl_email_login_status") else None,
-
                         messagebox.showerror("Email Login Error", m),
-
                     ))
-
-
 
             threading.Thread(target=_worker, daemon=True).start()
-
         except Exception as e:
-
             messagebox.showerror("Email Config Error", str(e))
 
-
-
     def _send_file_whatsapp(self, file_path=None, phone_override=None, from_ai=False, silent=False):
-
         fpath = file_path or self._resolve_send_candidate_path()
-
         if not fpath or not os.path.isfile(fpath):
-
             msg = "⚠️ No PDF or output file loaded yet. Open, sign, edit, or mask a file first."
-
             if not from_ai and not silent:
-
                 messagebox.showwarning("WhatsApp Direct Send", msg)
-
             return msg
-
-
 
         phone = (phone_override or self.wa_phone_var.get() or "").strip()
-
         if not phone:
-
             if from_ai or silent:
-
                 return "⚠️ Please specify a WhatsApp phone number (e.g. 'send whatsapp to +919876543210') or save a default number in '🤖 AI & Send'."
-
             phone = simpledialog.askstring("WhatsApp Recipient", "Enter WhatsApp phone number (with country code e.g. +919876543210):", parent=self.root)
-
             if not phone or not phone.strip():
-
                 return "Cancelled."
-
             self.wa_phone_var.set(phone.strip())
-
             self._save_delivery_vars_to_disk()
-
-
 
         cfg = DirectDeliveryManager.load_config()
-
         if hasattr(self, "lbl_delivery_live"):
-
             self.lbl_delivery_live.config(text=f"📲 Sending {os.path.basename(fpath)} to WhatsApp ({phone})...", fg="#0284C7")
 
-
-
         def _worker():
-
             try:
-
                 digits = DirectDeliveryManager.send_whatsapp_direct(
-
                     fpath,
-
                     phone,
-
                     caption=f"Document: {os.path.basename(fpath)}",
-
                     cfg=cfg,
-
                     status_cb=lambda s: self.root.after(0, lambda st=s: self.lbl_delivery_live.config(text=f"📲 {st}", fg="#0284C7") if hasattr(self, "lbl_delivery_live") else None),
-
                 )
-
                 self._delivery_cfg["wa_logged_in"] = True
-
                 self.root.after(0, lambda: (
-
                     self._refresh_delivery_badges(),
-
                     self.lbl_delivery_live.config(text=f"✓ Sent directly to WhatsApp +{digits}: {os.path.basename(fpath)} (0 files stored)", fg="#047857") if hasattr(self, "lbl_delivery_live") else None,
-
                     self._append_ai_message("AI Tool Bot", f"✓ WhatsApp file sent hands-free to +{digits}: {os.path.basename(fpath)} (zero file storage)."),
-
                 ))
-
                 if not silent and not from_ai:
-
                     self.root.after(0, lambda: messagebox.showinfo("WhatsApp Sent", f"✓ Sent directly without manual click:\n• File: {os.path.basename(fpath)}\n• Recipient: +{digits}\n• Stored Copies: None (zero file storage)"))
-
             except Exception as ex:
-
                 err_txt = str(ex)
-
                 self.root.after(0, lambda: (
-
                     self.lbl_delivery_live.config(text=f"❌ WhatsApp Send Failed: {err_txt[:90]}", fg="#DC2626") if hasattr(self, "lbl_delivery_live") else None,
-
                     self._append_ai_message("AI Tool Bot", f"❌ WhatsApp send error: {err_txt}"),
-
                 ))
-
                 if not silent and not from_ai:
-
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("WhatsApp Direct Send Failed", m))
 
-
-
         threading.Thread(target=_worker, daemon=True).start()
-
         return f"📲 Sending '{os.path.basename(fpath)}' directly to WhatsApp {phone} (no click needed, zero storage)..."
 
-
-
     def _send_file_email(self, file_path=None, to_override=None, subject_override=None, from_ai=False, silent=False):
-
         fpath = file_path or self._resolve_send_candidate_path()
-
         if not fpath or not os.path.isfile(fpath):
-
             msg = "⚠️ No PDF or output file loaded yet. Open, sign, edit, or mask a file first."
-
             if not from_ai and not silent:
-
                 messagebox.showwarning("Email Direct Send", msg)
-
             return msg
-
-
 
         self._save_delivery_vars_to_disk()
-
         cfg = dict(self._delivery_cfg)
-
         if not cfg.get("smtp_user") or not cfg.get("smtp_pass"):
-
             msg = "⚠️ Configure 1-time Email SMTP login in '🤖 AI & Send' tab first."
-
             if not from_ai and not silent:
-
                 messagebox.showwarning("Email Setup Needed", msg)
-
                 self.notebook.select(self.tab_ai_send)
-
             return msg
 
-
-
         to_addr = (to_override or self.email_to_var.get() or "").strip()
-
         if not to_addr:
-
             if from_ai or silent:
-
                 return "⚠️ Please provide recipient email (e.g. 'send email to client@example.com') or set default To address."
-
             to_addr = simpledialog.askstring("Email Recipient", "Enter recipient email address:", parent=self.root)
-
             if not to_addr or not to_addr.strip():
-
                 return "Cancelled."
-
             self.email_to_var.set(to_addr.strip())
-
             self._save_delivery_vars_to_disk()
-
             cfg = dict(self._delivery_cfg)
 
-
-
         if hasattr(self, "lbl_delivery_live"):
-
             self.lbl_delivery_live.config(text=f"📧 Sending {os.path.basename(fpath)} to {to_addr}...", fg="#0284C7")
 
-
-
         def _worker():
-
             try:
-
                 recips = DirectDeliveryManager.send_email_direct(
-
                     fpath, to_addrs=to_addr, subject=subject_override, cfg=cfg
-
                 )
-
                 self.root.after(0, lambda: (
-
                     self.lbl_delivery_live.config(text=f"✓ Sent directly via Email to {', '.join(recips)}: {os.path.basename(fpath)} (0 files stored)", fg="#047857") if hasattr(self, "lbl_delivery_live") else None,
-
                     self._append_ai_message("AI Tool Bot", f"✓ Email sent hands-free to {', '.join(recips)}: {os.path.basename(fpath)} (streamed from RAM, zero file storage)."),
-
                 ))
-
                 if not silent and not from_ai:
-
                     self.root.after(0, lambda: messagebox.showinfo("Email Sent", f"✓ Sent directly via SMTP client:\n• File: {os.path.basename(fpath)}\n• To: {', '.join(recips)}\n• Stored Copies: None (zero file storage)"))
-
             except Exception as ex:
-
                 err_txt = str(ex)
-
                 self.root.after(0, lambda: (
-
                     self.lbl_delivery_live.config(text=f"❌ Email Send Failed: {err_txt[:90]}", fg="#DC2626") if hasattr(self, "lbl_delivery_live") else None,
-
                     self._append_ai_message("AI Tool Bot", f"❌ Email send error: {err_txt}"),
-
                 ))
-
                 if not silent and not from_ai:
-
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("Email Direct Send Failed", m))
 
-
-
         threading.Thread(target=_worker, daemon=True).start()
-
         return f"📧 Sending '{os.path.basename(fpath)}' directly to {to_addr} via SMTP client (zero storage)..."
 
-
-
     def _trigger_auto_send(self, out_path):
-
         if not out_path or not os.path.isfile(out_path):
-
             return
-
         if self.auto_send_wa_var.get() and self.wa_phone_var.get().strip():
-
             self._send_file_whatsapp(file_path=out_path, silent=True)
-
         if self.auto_send_email_var.get() and self.email_to_var.get().strip() and self.smtp_user_var.get().strip():
-
             self._send_file_email(file_path=out_path, silent=True)
 
-
-
     def _append_ai_message(self, speaker: str, message: str):
-
         if not hasattr(self, "ai_chat_log"):
-
             return
-
         try:
-
             self.ai_chat_log.config(state=tk.NORMAL)
-
             tag = "user" if speaker == "You" else ("err" if message.startswith(("❌", "⚠️", "🔒")) else "bot")
-
             self.ai_chat_log.insert(tk.END, f"\n{speaker}: ", ("bold_" + tag,))
-
             self.ai_chat_log.insert(tk.END, f"{message}\n", (tag,))
-
             self.ai_chat_log.see(tk.END)
-
             self.ai_chat_log.config(state=tk.DISABLED)
-
         except Exception:
-
             pass
 
-
-
     def _clear_ai_chat(self):
-
         if hasattr(self, "ai_chat_log"):
-
             self.ai_chat_log.config(state=tk.NORMAL)
-
             self.ai_chat_log.delete("1.0", tk.END)
-
             self.ai_chat_log.config(state=tk.DISABLED)
-
         self._append_ai_message(
-
             "AI Tool Bot",
-
             "🤖 Chat cleared (RAM-only). Ask any command for A B INFOTECH Signer, OCR, Mask Maker, or Direct WhatsApp/Email Send. Type 'help' for examples.",
-
         )
-
-
 
     def _on_ai_send_command(self, preset_cmd=None):
-
         if preset_cmd is not None:
-
             text = preset_cmd
-
         else:
-
             text = self.ai_input_var.get().strip()
-
             self.ai_input_var.set("")
-
         if not text:
-
             return
-
         self._append_ai_message("You", text)
-
         reply = ToolOnlyOfflineAI.execute(self, text)
-
         self._append_ai_message("AI Tool Bot", reply)
 
-
-
     def _build_tab_ai_send(self, parent):
-
         scr = _get_screen_metrics(parent)
-
         left, _, right, ai_w = _make_responsive_split(parent, preferred_width=420, min_w=230, max_ratio=0.40, scrollable=True, bg="#FFFFFF", padx=8, pady=6)
-
         wrap_w = max(200, ai_w - 28)
 
-
-
         tk.Label(left, text="⚡ Direct Zero-Storage Client Delivery", font=get_sys_font(10, "bold"), fg="#1E3A8A", bg="#FFFFFF").pack(anchor=tk.W)
-
         tk.Label(
-
             left,
-
             text="🔒 Zero-Storage: Login once; files send directly from disk/RAM with zero stored copies.",
-
             font=get_sys_font(7, "italic"), fg="#047857", bg="#FFFFFF", wraplength=wrap_w, justify="left",
-
         ).pack(anchor=tk.W, pady=(1, 6))
 
-
-
-        # Card 1: WhatsApp Direct
-
         wa_card = tk.Frame(left, bg="#F0FDF4", relief=tk.SOLID, bd=1, padx=8, pady=6)
-
         wa_card.pack(fill=tk.X, pady=(0, 6))
-
         tk.Label(wa_card, text="📲 WhatsApp Direct (1-Time QR)", font=get_sys_font(9, "bold"), fg="#166534", bg="#F0FDF4").pack(anchor=tk.W)
-
         self.lbl_wa_session_status = tk.Label(wa_card, text="", font=get_sys_font(8, "bold"), bg="#F0FDF4", wraplength=wrap_w - 16, justify="left")
-
         self.lbl_wa_session_status.pack(anchor=tk.W, pady=(2, 4))
 
-
-
         wa_btn_r = tk.Frame(wa_card, bg="#F0FDF4")
-
         wa_btn_r.pack(fill=tk.X, pady=(0, 4))
-
         ttk.Button(wa_btn_r, text="🔐 1-Time QR Login", style="Primary3D.TButton", command=self._launch_whatsapp_qr_login).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-
         ttk.Button(wa_btn_r, text="🧹 Reset", style="Tool3D.TButton", command=self._clear_whatsapp_login).pack(side=tk.RIGHT)
 
-
-
         wa_num_r = tk.Frame(wa_card, bg="#F0FDF4")
-
         wa_num_r.pack(fill=tk.X, pady=(2, 4))
-
         tk.Label(wa_num_r, text="CC:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
-
         ttk.Entry(wa_num_r, textvariable=self.wa_cc_var, width=4, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(2, 4))
-
         tk.Label(wa_num_r, text="Phone:", font=get_sys_font(8), bg="#F0FDF4").pack(side=tk.LEFT)
-
         ttk.Entry(wa_num_r, textvariable=self.wa_phone_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
-
-
         wa_act_r = tk.Frame(wa_card, bg="#F0FDF4")
-
         wa_act_r.pack(fill=tk.X)
-
         tk.Checkbutton(wa_act_r, text="Auto-Send after Sign/Save", variable=self.auto_send_wa_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#166534", bg="#F0FDF4").pack(side=tk.LEFT)
-
         ttk.Button(wa_act_r, text="💾 Save", style="Tool3D.TButton", command=self._save_delivery_vars_to_disk).pack(side=tk.RIGHT)
-
         ttk.Button(wa_card, text="📲 Send Latest File via WhatsApp Now", style="Primary3D.TButton", command=lambda: self._send_file_whatsapp()).pack(fill=tk.X, ipady=2 if scr["is_tiny"] else 3, pady=(4, 0))
 
-
-
-        # Card 2: Email Direct
-
         em_card = tk.Frame(left, bg="#EFF6FF", relief=tk.SOLID, bd=1, padx=8, pady=6)
-
         em_card.pack(fill=tk.X, pady=(0, 6))
-
         tk.Label(em_card, text="📧 Email Direct (1-Time SMTP)", font=get_sys_font(9, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(anchor=tk.W)
-
         self.lbl_email_login_status = tk.Label(em_card, text="", font=get_sys_font(8, "bold"), bg="#EFF6FF", wraplength=wrap_w - 16, justify="left")
-
         self.lbl_email_login_status.pack(anchor=tk.W, pady=(2, 4))
 
-
-
         pr_r = tk.Frame(em_card, bg="#EFF6FF")
-
         pr_r.pack(fill=tk.X, pady=2)
-
         tk.Label(pr_r, text="Provider:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-
         cb_pr = ttk.Combobox(pr_r, textvariable=self.email_preset_var, values=list(DirectDeliveryManager.SMTP_PRESETS.keys()), state="readonly", font=get_sys_font(8))
-
         cb_pr.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
         cb_pr.bind("<<ComboboxSelected>>", self._on_smtp_preset_changed)
 
-
-
         srv_r = tk.Frame(em_card, bg="#EFF6FF")
-
         srv_r.pack(fill=tk.X, pady=2)
-
         tk.Label(srv_r, text="SMTP:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-
         ttk.Entry(srv_r, textvariable=self.smtp_host_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
-
         ttk.Entry(srv_r, textvariable=self.smtp_port_var, width=5, font=get_sys_font(8)).pack(side=tk.LEFT, padx=(0, 2))
-
         tk.Checkbutton(srv_r, text="SSL", variable=self.smtp_ssl_var, bg="#EFF6FF", font=get_sys_font(7)).pack(side=tk.RIGHT)
 
-
-
         usr_r = tk.Frame(em_card, bg="#EFF6FF")
-
         usr_r.pack(fill=tk.X, pady=2)
-
         tk.Label(usr_r, text="From:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-
         ttk.Entry(usr_r, textvariable=self.smtp_user_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-
-
         pwd_r = tk.Frame(em_card, bg="#EFF6FF")
-
         pwd_r.pack(fill=tk.X, pady=2)
-
         tk.Label(pwd_r, text="App Pass:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-
         ttk.Entry(pwd_r, textvariable=self.smtp_pass_var, show="*", font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-
-
         to_r = tk.Frame(em_card, bg="#EFF6FF")
-
         to_r.pack(fill=tk.X, pady=2)
-
         tk.Label(to_r, text="To:", font=get_sys_font(8), width=8, anchor=tk.W, bg="#EFF6FF").pack(side=tk.LEFT)
-
         ttk.Entry(to_r, textvariable=self.email_to_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-
-
         em_act_r = tk.Frame(em_card, bg="#EFF6FF")
-
         em_act_r.pack(fill=tk.X, pady=(3, 0))
-
         tk.Checkbutton(em_act_r, text="Auto-Send after Sign/Save", variable=self.auto_send_email_var, command=self._save_delivery_vars_to_disk, font=get_sys_font(7, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(side=tk.LEFT)
-
         ttk.Button(em_act_r, text="✓ Save & Test", style="Tool3D.TButton", command=self._test_and_save_email_login).pack(side=tk.RIGHT)
-
-
-
         ttk.Button(em_card, text="📧 Send Latest File via Email Now", style="Primary3D.TButton", command=lambda: self._send_file_email()).pack(fill=tk.X, ipady=2 if scr["is_tiny"] else 3, pady=(4, 0))
 
-
-
         self.lbl_delivery_live = tk.Label(left, text="Ready for zero-storage direct delivery.", font=get_sys_font(8, "bold"), fg="#475569", bg="#FFFFFF", wraplength=wrap_w, justify="left")
-
         self.lbl_delivery_live.pack(anchor=tk.W, pady=(2, 4))
-
         self._refresh_delivery_badges()
 
-
-
-        # RIGHT PANEL: Offline Tool-Only AI Chatbot
-
         right.configure(bg="#FFFFFF", padx=8, pady=6)
-
         hdr = tk.Frame(right, bg="#0F172A", padx=8, pady=6)
-
         hdr.pack(fill=tk.X, pady=(0, 5))
-
         tk.Label(hdr, text="🤖 Offline Tool-Only AI Assistant", font=get_sys_font(9 if scr["is_tiny"] else 10, "bold"), fg="#FFFFFF", bg="#0F172A").pack(side=tk.LEFT)
-
         if not scr["is_tiny"]:
-
             tk.Label(hdr, text="100% Offline • Tool Only", font=get_sys_font(8, "bold"), fg="#34D399", bg="#0F172A").pack(side=tk.RIGHT)
 
-
-
         chips = tk.Frame(right, bg="#F8FAFC", padx=4, pady=3, relief=tk.SOLID, bd=1)
-
         chips.pack(fill=tk.X, pady=(0, 5))
-
         for label, cmd_txt in [
-
-            ("❓ Help", "help"),
-
-            ("📊 Status", "status"),
-
-            ("🔍 OCR", "run ocr"),
-
-            ("🧹 Clear OCR", "clear ocr"),
-
-            ("🪪 Mask Aadhaar", "mask aadhaar"),
-
-            ("🚀 Sign", "sign pdf"),
-
-            ("📲 WA", "send whatsapp"),
-
-            ("📧 Email", "send email"),
-
-            ("🧹 Clear Chat", "__CLEAR__"),
-
+            ("❓ Help", "help"), ("📊 Status", "status"), ("🔍 OCR", "run ocr"),
+            ("🧹 Clear OCR", "clear ocr"), ("🪪 Mask Aadhaar", "mask aadhaar"),
+            ("🚀 Sign", "sign pdf"), ("📲 WA", "send whatsapp"), ("📧 Email", "send email"), ("🧹 Clear Chat", "__CLEAR__"),
         ]:
-
             act = self._clear_ai_chat if cmd_txt == "__CLEAR__" else (lambda c=cmd_txt: self._on_ai_send_command(c))
-
             ttk.Button(chips, text=label, style="Tool3D.TButton", command=act).pack(side=tk.LEFT, padx=2, pady=1)
 
-
-
         chat_wrap = tk.Frame(right, bg="#F8FAFC", relief=tk.SOLID, bd=1)
-
         chat_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 5))
-
         ch_scr = ttk.Scrollbar(chat_wrap, orient=tk.VERTICAL)
-
         ch_scr.pack(side=tk.RIGHT, fill=tk.Y)
-
         self.ai_chat_log = tk.Text(chat_wrap, wrap=tk.WORD, font=get_sys_font(8 if scr["is_tiny"] else 9), bg="#F8FAFC", fg="#0F172A", bd=0, padx=8, pady=6, yscrollcommand=ch_scr.set)
-
         self.ai_chat_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
         ch_scr.config(command=self.ai_chat_log.yview)
-
         self.ai_chat_log.tag_configure("bold_user", font=get_sys_font(9, "bold"), foreground="#1D4ED8")
-
         self.ai_chat_log.tag_configure("user", font=get_sys_font(9), foreground="#1E293B")
-
         self.ai_chat_log.tag_configure("bold_bot", font=get_sys_font(9, "bold"), foreground="#047857")
-
         self.ai_chat_log.tag_configure("bot", font=get_sys_font(9), foreground="#0F172A")
-
         self.ai_chat_log.tag_configure("bold_err", font=get_sys_font(9, "bold"), foreground="#B91C1C")
-
         self.ai_chat_log.tag_configure("err", font=get_sys_font(9), foreground="#991B1B")
-
         self.ai_chat_log.config(state=tk.DISABLED)
 
-
-
         inp_row = tk.Frame(right, bg="#FFFFFF")
-
         inp_row.pack(fill=tk.X)
-
         self.ai_input_var = tk.StringVar()
-
         ent_ai = ttk.Entry(inp_row, textvariable=self.ai_input_var, font=get_sys_font(9))
-
         ent_ai.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=3)
-
         ent_ai.bind("<Return>", lambda _e: self._on_ai_send_command())
-
         ttk.Button(inp_row, text="▶ Execute", style="Primary3D.TButton", command=self._on_ai_send_command).pack(side=tk.RIGHT, ipady=2)
 
-
-
         self._append_ai_message(
-
             "AI Tool Bot",
-
             "Welcome! I am your offline AI assistant built strictly for A B INFOTECH Signer & PDF Power Suite.\n"
-
             "Give any command for Sign PDF, OCR & Edit, Mask Maker, Compress, Merge, Verify, Remove Sign, or Direct WhatsApp/Email Send. General off-tool questions are blocked.",
-
         )
 
-
-
-    # =========================================================================
 
     # TAB 7: ℹ️ ABOUT & LICENSE
 
@@ -17635,13 +17202,9 @@ class VisualPdfSignerApp:
 
 
         lic_info = LicenseManager.get_license_info()
-
         exp_date = lic_info.get("expiredate", "Unknown")
-
         key_val = lic_info.get("key") or "Not Installed"
-
         lic_id_val = lic_info.get("id")
-
         client_email_val = LicenseManager.get_effective_client_email(lic_info)
 
         hw_id = LicenseManager.get_hardware_id()
@@ -17657,9 +17220,7 @@ class VisualPdfSignerApp:
         tk.Label(card2, text=f"• Machine / Hardware ID: {hw_id}", font=get_sys_font(8), bg="#FFFFFF").pack(anchor=tk.W, pady=2)
 
         tk.Label(card2, text=f"• Database Record ID: {lic_id_val if lic_id_val else 'N/A'}", font=get_sys_font(8), bg="#FFFFFF").pack(anchor=tk.W, pady=2)
-
         tk.Label(card2, text=f"• License Key: {key_val}", font=get_sys_font(8), bg="#FFFFFF").pack(anchor=tk.W, pady=2)
-
         tk.Label(card2, text=f"• Client Email: {client_email_val}", font=get_sys_font(8, "bold"), fg="#0E7490", bg="#FFFFFF").pack(anchor=tk.W, pady=2)
 
         tk.Label(card2, text=f"• License Edition: {tier_val} Edition", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W, pady=2)
@@ -18199,9 +17760,7 @@ class VisualPdfSignerApp:
         self.lbl_sign_status.config(text=f"✓ Signed Successfully: {os.path.basename(out_path)}", fg="#047857")
 
         self.sign_viewer.load_pdf(out_path)
-
         self._on_file_output_ready(out_path)
-
         messagebox.showinfo("Signed Successfully", f"Document signed and verified:\n{out_path}")
 
 
