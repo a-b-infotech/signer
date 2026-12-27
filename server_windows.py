@@ -2186,6 +2186,7 @@ class ToolOnlyOfflineAI:
     TOOL_TERMS = (
         "pdf", "sign", "dsc", "token", "pfx", "p12", "pin", "ocr", "edit", "text", "searchable",
         "mask", "aadhaar", "aadhar", "pan", "phone", "redac", "blur", "pixelate", "cutout",
+        "transparent", "background", "bg", "png", "jpg", "jpeg", "smooth", "similarity", "tolerance",
         "compress", "merge", "split", "extract", "rotate", "protect", "encrypt", "password",
         "verify", "remove sign", "strip", "clear", "clean", "close", "open", "load", "save",
         "whatsapp", "email", "mail", "send", "auto send", "autosend", "login", "qr", "smtp",
@@ -2223,6 +2224,7 @@ class ToolOnlyOfflineAI:
             "• Sign PDF: 'sign pdf', 'open pdf', 'pin 123456', 'reason Approved', 'all pages on'\n"
             "• OCR & Edit: 'run ocr', 'make searchable pdf', 'set ocr language hindi', 'photocopy boost on', 'search text <word>', 'clear ocr', 'save edited pdf'\n"
             "• Mask Maker: 'open mask maker', 'mask aadhaar', 'mask pan', 'mask text <word>', 'mask mode blur/pixelate/black/cutout', 'clear mask', 'save masked file'\n"
+            "• Transparent PNG: 'open transparent png', 'make transparent', 'remove background', 'save transparent png', 'clear transparent'\n"
             "• PDF Tools: 'compress pdf', 'merge pdf', 'verify pdf', 'remove sign', 'rotate pdf 90', 'protect pdf pass123', 'extract pages 1-3'\n"
             "• Direct Zero-Storage Send:\n"
             "   - 'whatsapp login' (1-time QR)\n"
@@ -2305,6 +2307,8 @@ class ToolOnlyOfflineAI:
                 app.virtual_editor.clear_pdf()
             if hasattr(app, "mask_maker_frame") and hasattr(app.mask_maker_frame, "clear_file"):
                 app.mask_maker_frame.clear_file()
+            if hasattr(app, "transparent_png_frame") and hasattr(app.transparent_png_frame, "clear_file"):
+                app.transparent_png_frame.clear_file()
             app.last_output_path = None
             return "✓ Cleared loaded documents, previews, OCR spans, and masks across all tabs."
 
@@ -2448,6 +2452,20 @@ class ToolOnlyOfflineAI:
             cls._switch_tab(app, app.tab_mask)
             app.root.after(50, app.mask_maker_frame.save_masked_output)
             return "💾 Opening Save dialog for masked file..."
+
+        if any(k in low for k in ("transparent", "remove background", "remove bg", "jpg to png")):
+            if hasattr(app, "tab_transparent_png"):
+                cls._switch_tab(app, app.tab_transparent_png)
+            if ("clear" in low or "reset" in low) and hasattr(app, "transparent_png_frame"):
+                app.transparent_png_frame.clear_file()
+                return "🧹 Cleared Transparent PNG tool."
+            if "save" in low and hasattr(app, "transparent_png_frame"):
+                app.root.after(50, app.transparent_png_frame.save_transparent_png)
+                return "💾 Opening Save dialog for Transparent PNG..."
+            if hasattr(app, "transparent_png_frame") and app.transparent_png_frame.source_pil:
+                app.transparent_png_frame._render_preview()
+                return "🪄 Switched to Transparent PNG Maker and refreshed transparency preview."
+            return "🪄 Switched to Transparent PNG Maker tab. Click 'Open JPG/PNG' or say 'save transparent png'."
 
         pin_m = re.search(r"\bpin\s*[:=]?\s*(\S+)", cmd, flags=re.IGNORECASE)
         if pin_m:
@@ -15641,6 +15659,826 @@ class MaskMakerFrame(tk.Frame):
             messagebox.showerror("Save Error", f"Failed to save masked file:\n{e}")
 
 
+
+
+# ==========================================
+# 5.6. JPG TO TRANSPARENT PNG MAKER TOOL
+# ==========================================
+class TransparentPngFrame(tk.Frame):
+    """
+    A B INFOTECH - JPG / Image / PDF to Transparent PNG Studio:
+    Inspired by onlinepngtools.com/create-transparent-png:
+    - Click anywhere on preview image (Eyedropper) or use Color Picker / Auto-Corner pick.
+    - Supports Multi-Color sampling, Similarity % threshold, Match Outer Pixels Only (flood-fill),
+      Smooth Edges with Radius control + edge anti-halo decontamination, Invert Transparency Mask,
+      Auto-Trim margins, Checkerboard (Light/Dark), B&W Alpha Mask, Side-by-Side compare,
+      and Zero-Storage direct WhatsApp / Email delivery.
+    """
+
+    IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif', '.gif', '.ico'}
+    PDF_EXTS = {'.pdf'}
+
+    def __init__(self, parent, main_app=None):
+        super().__init__(parent, bg="#F1F5F9")
+        self.main_app = main_app
+        self.file_path = None
+        self.source_pil = None      # Original loaded RGBA PIL Image
+        self.result_pil = None      # Latest computed RGBA (or mask) PIL Image
+        self._fitz_doc = None
+        self.pdf_page_count = 0
+        self.pdf_page_idx = 0
+        self.scale = 1.0
+        self._base_scale_fitted = False
+        self.tk_preview = None
+        self._render_after_id = None
+        self._compare_original = False
+
+        # Color & processing controls
+        self.target_hex_var = tk.StringVar(value="#FFFFFF")
+        self.extra_colors = []       # list of extra (R, G, B) tuples sampled by user
+        self.seed_points = []        # list of (x, y) pixel coords for flood-fill seeds
+        self.add_sample_mode_var = tk.BooleanVar(value=False)
+        self.similarity_var = tk.IntVar(value=22)
+        self.outer_only_var = tk.BooleanVar(value=False)
+        self.smooth_edges_var = tk.BooleanVar(value=True)
+        self.edge_radius_var = tk.IntVar(value=2)
+        self.dehalo_var = tk.BooleanVar(value=True)
+        self.invert_var = tk.BooleanVar(value=False)
+        self.auto_trim_var = tk.BooleanVar(value=False)
+        self.preview_mode_var = tk.StringVar(value="Checkerboard (Light)")
+        self.export_format_var = tk.StringVar(value="PNG Transparent (.png)")
+        self.file_path_var = tk.StringVar(value="")
+
+        self._build_ui()
+
+    @staticmethod
+    def parse_hex_color(color_str: str, fallback=(255, 255, 255)):
+        s = (color_str or "").strip()
+        if s.startswith("#"):
+            s = s[1:]
+        if len(s) == 3 and all(c in "0123456789abcdefABCDEF" for c in s):
+            s = "".join(ch * 2 for ch in s)
+        if len(s) == 6 and all(c in "0123456789abcdefABCDEF" for c in s):
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        return fallback
+
+    @staticmethod
+    def rgb_to_hex(rgb) -> str:
+        return f"#{int(rgb[0]):02X}{int(rgb[1]):02X}{int(rgb[2]):02X}"
+
+    @classmethod
+    def make_transparent_image(
+        cls,
+        src_img,
+        target_colors=None,
+        similarity_pct=22.0,
+        outer_only=False,
+        seed_points=None,
+        smooth_edges=True,
+        edge_radius=2,
+        dehalo=True,
+        invert_mask=False,
+        auto_trim=False,
+        return_mask_only=False,
+    ):
+        """
+        Convert JPG/Image to transparent RGBA PNG or B&W transparency mask.
+        Uses fast vectorized NumPy when available, with pure-Pillow C fallback.
+        """
+        from PIL import Image as PIL_Image, ImageDraw, ImageFilter, ImageChops
+
+        if src_img is None:
+            return None
+        rgba = src_img.convert("RGBA")
+        w, h = rgba.size
+        colors = list(target_colors) if target_colors else [(255, 255, 255)]
+        sim = max(0.0, min(100.0, float(similarity_pct)))
+        radius = max(0, min(10, int(edge_radius)))
+
+        try:
+            import numpy as np
+            arr = np.asarray(rgba, dtype=np.float32)
+            rgb = arr[:, :, :3]
+            orig_a = arr[:, :, 3]
+            max_dist = 441.6729559300637  # sqrt(255^2 * 3)
+            thresh = sim / 100.0 * max_dist
+
+            min_dist = None
+            for (tr, tg, tb) in colors:
+                dr = rgb[:, :, 0] - float(tr)
+                dg = rgb[:, :, 1] - float(tg)
+                db = rgb[:, :, 2] - float(tb)
+                d = np.sqrt(dr * dr + dg * dg + db * db)
+                min_dist = d if min_dist is None else np.minimum(min_dist, d)
+
+            matched = (min_dist <= thresh)
+            matched_u8 = (matched.astype(np.uint8) * 255)
+
+            if outer_only:
+                padded = PIL_Image.new("L", (w + 2, h + 2), 255)
+                padded.paste(PIL_Image.fromarray(matched_u8, mode="L"), (1, 1))
+                ImageDraw.floodfill(padded, (0, 0), 128, thresh=0)
+                if seed_points:
+                    for (sx, sy) in seed_points:
+                        ix, iy = int(sx), int(sy)
+                        if 0 <= ix < w and 0 <= iy < h:
+                            if padded.getpixel((ix + 1, iy + 1)) == 255:
+                                ImageDraw.floodfill(padded, (ix + 1, iy + 1), 128, thresh=0)
+                flood_arr = np.asarray(padded.crop((1, 1, w + 1, h + 1)), dtype=np.uint8)
+                to_remove = (flood_arr == 128)
+            else:
+                to_remove = matched
+
+            if invert_mask:
+                to_remove = np.logical_not(to_remove)
+
+            keep_u8 = np.where(to_remove, 0, 255).astype(np.uint8)
+            alpha_f = keep_u8.astype(np.float32)
+
+            if smooth_edges and radius > 0:
+                keep_im = PIL_Image.fromarray(keep_u8, mode="L")
+                # Erode core opaque body slightly so interiors stay 100% solid while perimeter feathers
+                k_sz = max(3, min(7, 2 * min(3, radius) + 1))
+                eroded_im = keep_im.filter(ImageFilter.MinFilter(k_sz))
+                blurred_im = keep_im.filter(ImageFilter.GaussianBlur(radius=max(0.6, radius * 0.55)))
+                eroded_arr = np.asarray(eroded_im, dtype=np.float32)
+                blurred_arr = np.asarray(blurred_im, dtype=np.float32)
+
+                # Soft distance transition on perimeter anti-aliased pixels
+                low_t = thresh * 0.65
+                high_t = max(low_t + 6.0, thresh * (1.0 + 0.14 * radius))
+                if not invert_mask and not outer_only:
+                    dist_alpha = np.clip((min_dist - low_t) / (high_t - low_t) * 255.0, 0.0, 255.0)
+                    alpha_f = np.where(
+                        eroded_arr > 0,
+                        255.0,
+                        np.minimum(255.0, 0.55 * blurred_arr + 0.45 * dist_alpha),
+                    )
+                else:
+                    # Respect keep/remove boundary cleanly even in flood-fill/inverted mode
+                    edge_band = np.where(keep_u8 > 0, np.where(eroded_arr > 0, 255.0, blurred_arr), blurred_arr * 0.45)
+                    alpha_f = np.clip(edge_band, 0.0, 255.0)
+
+            final_a = np.clip(orig_a * (alpha_f / 255.0), 0.0, 255.0)
+
+            # Edge background color decontamination (reduces white halo around dark logos/signatures)
+            rgb_out = rgb.copy()
+            if dehalo and not invert_mask and len(colors) == 1:
+                br, bg, bb = [float(x) for x in colors[0]]
+                a_norm = final_a / 255.0
+                edge_mask = (a_norm > 0.05) & (a_norm < 0.92)
+                if np.any(edge_mask):
+                    denom = np.maximum(a_norm, 0.20)
+                    for c_i, b_val in enumerate((br, bg, bb)):
+                        decontam = np.clip((rgb[:, :, c_i] - (1.0 - a_norm) * b_val) / denom, 0.0, 255.0)
+                        rgb_out[:, :, c_i] = np.where(edge_mask, 0.72 * decontam + 0.28 * rgb[:, :, c_i], rgb[:, :, c_i])
+
+            if return_mask_only:
+                mask_u8 = np.clip(final_a, 0, 255).astype(np.uint8)
+                return PIL_Image.fromarray(mask_u8, mode="L").convert("RGBA")
+
+            out_arr = np.dstack([
+                np.clip(rgb_out, 0, 255).astype(np.uint8),
+                np.clip(final_a, 0, 255).astype(np.uint8),
+            ])
+            out_img = PIL_Image.fromarray(out_arr, mode="RGBA")
+        except ImportError:
+            # Pure-Pillow C fallback
+            rgb_im = rgba.convert("RGB")
+            orig_a_im = rgba.split()[3]
+            max_ch_thresh = int(min(255, max(0, sim / 100.0 * 255.0 * 1.45)))
+            matched_im = PIL_Image.new("L", (w, h), 0)
+            for (tr, tg, tb) in colors:
+                solid = PIL_Image.new("RGB", (w, h), (int(tr), int(tg), int(tb)))
+                diff = ImageChops.difference(rgb_im, solid)
+                dr, dg, db = diff.split()
+                maxd = ImageChops.lighter(ImageChops.lighter(dr, dg), db)
+                m = maxd.point(lambda v, t=max_ch_thresh: 255 if v <= t else 0)
+                matched_im = ImageChops.lighter(matched_im, m)
+
+            if outer_only:
+                padded = PIL_Image.new("L", (w + 2, h + 2), 255)
+                padded.paste(matched_im, (1, 1))
+                ImageDraw.floodfill(padded, (0, 0), 128, thresh=0)
+                if seed_points:
+                    for (sx, sy) in seed_points:
+                        ix, iy = int(sx), int(sy)
+                        if 0 <= ix < w and 0 <= iy < h and padded.getpixel((ix + 1, iy + 1)) == 255:
+                            ImageDraw.floodfill(padded, (ix + 1, iy + 1), 128, thresh=0)
+                to_remove_im = padded.crop((1, 1, w + 1, h + 1)).point(lambda v: 255 if v == 128 else 0)
+            else:
+                to_remove_im = matched_im
+
+            if invert_mask:
+                to_remove_im = ImageChops.invert(to_remove_im)
+
+            keep_im = ImageChops.invert(to_remove_im)
+            if smooth_edges and radius > 0:
+                keep_im = keep_im.filter(ImageFilter.GaussianBlur(radius=max(0.6, radius * 0.5)))
+
+            final_a_im = ImageChops.darker(orig_a_im, keep_im)
+            if return_mask_only:
+                return final_a_im.convert("RGBA")
+            out_img = rgba.copy()
+            out_img.putalpha(final_a_im)
+
+        if auto_trim and not return_mask_only:
+            bbox = out_img.getbbox()
+            if bbox:
+                out_img = out_img.crop(bbox)
+        return out_img
+
+
+    def _build_ui(self):
+        split = tk.Frame(self, bg="#F1F5F9")
+        split.pack(fill=tk.BOTH, expand=True)
+
+        left_outer = tk.Frame(split, bg="#FFFFFF", width=410, relief=tk.RAISED, bd=1)
+        left_outer.pack(side=tk.LEFT, fill=tk.Y)
+        left_outer.pack_propagate(False)
+
+        bot = tk.Frame(left_outer, bg="#FFFFFF", padx=10, pady=8, bd=1, relief=tk.GROOVE)
+        bot.pack(side=tk.BOTTOM, fill=tk.X)
+
+        tk.Label(bot, text="Output Format:", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W)
+        fmt_choices = [
+            "PNG Transparent (.png)",
+            "WEBP Transparent (.webp)",
+            "TIFF Transparent (.tiff)",
+            "Transparency Alpha Mask Only (_mask.png)",
+        ]
+        ttk.Combobox(bot, textvariable=self.export_format_var, values=fmt_choices, state="readonly", font=get_sys_font(8)).pack(fill=tk.X, pady=(2, 6))
+
+        self.lbl_status = tk.Label(
+            bot,
+            text="Open any JPG, PNG, WEBP, or PDF to remove background & create Transparent PNG.",
+            font=get_sys_font(8),
+            fg="#059669",
+            bg="#FFFFFF",
+            wraplength=380,
+            justify="left",
+        )
+        self.lbl_status.pack(anchor=tk.W, pady=(0, 6))
+
+        ttk.Button(bot, text="🪄 SAVE TRANSPARENT PNG", style="Primary3D.TButton", command=self.save_transparent_png).pack(fill=tk.X, ipady=4)
+        if self.main_app:
+            ds_row = tk.Frame(bot, bg="#FFFFFF")
+            ds_row.pack(fill=tk.X, pady=(4, 0))
+            ttk.Button(ds_row, text="📲 Send WhatsApp", style="Tool3D.TButton", command=lambda: self.main_app._send_file_whatsapp()).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+            ttk.Button(ds_row, text="📧 Send Email", style="Tool3D.TButton", command=lambda: self.main_app._send_file_email()).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+
+        ctrl_canvas = tk.Canvas(left_outer, bg="#FFFFFF", highlightthickness=0)
+        ctrl_scroll = ttk.Scrollbar(left_outer, orient="vertical", command=ctrl_canvas.yview)
+        left = tk.Frame(ctrl_canvas, bg="#FFFFFF", padx=10, pady=8)
+        left.bind("<Configure>", lambda e: ctrl_canvas.configure(scrollregion=ctrl_canvas.bbox("all")))
+        ctrl_canvas.create_window((0, 0), window=left, anchor="nw", width=390)
+        ctrl_canvas.configure(yscrollcommand=ctrl_scroll.set)
+        ctrl_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        ctrl_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        right = tk.Frame(split, bg="#CBD5E1")
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        self._populate_controls_and_canvas(left, right, pane_w=390)
+
+
+    def _populate_controls_and_canvas(self, left, right, pane_w=390):
+        tk.Label(left, text="🪄 JPG to Transparent PNG Maker", font=get_sys_font(10, "bold"), fg="#1E40AF", bg="#FFFFFF").pack(anchor=tk.W)
+        tk.Label(left, text="Turn JPG, PNG, WEBP, BMP, or PDF pages into clean transparent PNGs.", font=get_sys_font(8), fg="#64748B", bg="#FFFFFF", wraplength=max(190, pane_w - 24), justify="left").pack(anchor=tk.W, pady=(0, 6))
+
+        # 1. File Picker
+        f_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        f_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(f_card, text="1. Select Input Image / JPG / PDF:", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W)
+        f_row = tk.Frame(f_card, bg="#F8FAFC")
+        f_row.pack(fill=tk.X, pady=(3, 0))
+        ttk.Entry(f_row, textvariable=self.file_path_var, font=get_sys_font(8)).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        ttk.Button(f_row, text="📂 Open JPG/PNG", style="Tool3D.TButton", command=self.browse_input_file).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Button(f_row, text="❌", style="Tool3D.TButton", width=3, command=self.clear_file).pack(side=tk.RIGHT)
+
+        # 2. Target Color to Make Transparent (Exact OnlinePNGTools Parity)
+        c_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        c_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(c_card, text="2. Transparent Color Selection:", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W)
+        tk.Label(c_card, text="Click directly on the preview image OR pick/type a color below.", font=get_sys_font(7), fg="#475569", bg="#F8FAFC", wraplength=max(180, pane_w - 36), justify="left").pack(anchor=tk.W, pady=(0, 4))
+
+        clr_row = tk.Frame(c_card, bg="#F8FAFC")
+        clr_row.pack(fill=tk.X, pady=(0, 4))
+        self.lbl_swatch = tk.Label(clr_row, text="  ", bg="#FFFFFF", width=4, relief=tk.SOLID, bd=1)
+        self.lbl_swatch.pack(side=tk.LEFT, padx=(0, 6))
+        ent_hex = ttk.Entry(clr_row, textvariable=self.target_hex_var, width=10, font=get_sys_font(9, "bold"))
+        ent_hex.pack(side=tk.LEFT, padx=(0, 4))
+        ent_hex.bind("<Return>", lambda _e: self._on_hex_changed())
+        ttk.Button(clr_row, text="🎨 Pick", style="Tool3D.TButton", command=self._pick_color_dialog).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(clr_row, text="💧 Auto Corner", style="Tool3D.TButton", command=self.auto_pick_corner_color).pack(side=tk.RIGHT)
+
+        pre_row = tk.Frame(c_card, bg="#F8FAFC")
+        pre_row.pack(fill=tk.X, pady=(0, 4))
+        for label, hx in [("White", "#FFFFFF"), ("Off-White", "#F5F5F5"), ("Black", "#000000"), ("Green", "#00FF00"), ("Blue", "#0000FF")]:
+            ttk.Button(pre_row, text=label, style="Tool3D.TButton", command=lambda h=hx: self._set_target_hex(h)).pack(side=tk.LEFT, padx=(0, 2))
+
+        tk.Checkbutton(
+            c_card,
+            text="➕ Add Multi-Color Samples on Click (for shadows / uneven JPG)",
+            variable=self.add_sample_mode_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8),
+            fg="#0F172A",
+        ).pack(anchor=tk.W)
+        samp_row = tk.Frame(c_card, bg="#F8FAFC")
+        samp_row.pack(fill=tk.X, pady=(2, 0))
+        self.lbl_extra_samples = tk.Label(samp_row, text="Extra Samples: 0 | Flood Seeds: 0", font=get_sys_font(7), fg="#64748B", bg="#F8FAFC")
+        self.lbl_extra_samples.pack(side=tk.LEFT)
+        ttk.Button(samp_row, text="Reset Samples", style="Tool3D.TButton", command=self.reset_extra_samples).pack(side=tk.RIGHT)
+
+        # 3. Color Similarity & Area Matching
+        t_card = tk.Frame(left, bg="#EFF6FF", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        t_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(t_card, text="3. Similarity & Flood-Fill Matching:", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#EFF6FF").pack(anchor=tk.W)
+
+        sim_hdr = tk.Frame(t_card, bg="#EFF6FF")
+        sim_hdr.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(sim_hdr, text="Color Similarity (% of similar tones):", font=get_sys_font(8), bg="#EFF6FF").pack(side=tk.LEFT)
+        self.lbl_sim_val = tk.Label(sim_hdr, text="22%", font=get_sys_font(8, "bold"), fg="#1E40AF", bg="#EFF6FF")
+        self.lbl_sim_val.pack(side=tk.RIGHT)
+
+        tk.Scale(
+            t_card,
+            from_=0,
+            to=75,
+            orient=tk.HORIZONTAL,
+            variable=self.similarity_var,
+            bg="#EFF6FF",
+            highlightthickness=0,
+            showvalue=0,
+            command=self._on_param_changed,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        tk.Checkbutton(
+            t_card,
+            text="Match Outer Pixels Only (Flood-fill; keep inner matching colors)",
+            variable=self.outer_only_var,
+            bg="#EFF6FF",
+            font=get_sys_font(8, "bold"),
+            fg="#1E293B",
+            command=self._schedule_render,
+        ).pack(anchor=tk.W)
+
+        # 4. Refine & Smooth Edges + Output Options
+        e_card = tk.Frame(left, bg="#F8FAFC", relief=tk.SOLID, bd=1, padx=8, pady=6)
+        e_card.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(e_card, text="4. Refine Edges & Mask Options:", font=get_sys_font(8, "bold"), fg="#1E293B", bg="#F8FAFC").pack(anchor=tk.W)
+
+        tk.Checkbutton(
+            e_card,
+            text="Smooth Edges (Anti-Aliased Semi-Transparent Perimeter)",
+            variable=self.smooth_edges_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8),
+            command=self._schedule_render,
+        ).pack(anchor=tk.W, pady=(2, 0))
+
+        rad_row = tk.Frame(e_card, bg="#F8FAFC")
+        rad_row.pack(fill=tk.X, pady=(2, 2))
+        tk.Label(rad_row, text="Edge Smooth Radius (px):", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT)
+        self.lbl_rad_val = tk.Label(rad_row, text="2 px", font=get_sys_font(8, "bold"), fg="#0F172A", bg="#F8FAFC")
+        self.lbl_rad_val.pack(side=tk.RIGHT)
+        tk.Scale(
+            e_card,
+            from_=0,
+            to=10,
+            orient=tk.HORIZONTAL,
+            variable=self.edge_radius_var,
+            bg="#F8FAFC",
+            highlightthickness=0,
+            showvalue=0,
+            command=self._on_param_changed,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        tk.Checkbutton(
+            e_card,
+            text="Remove White/BG Halo Fringe (Decontaminate Edge Color)",
+            variable=self.dehalo_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8),
+            command=self._schedule_render,
+        ).pack(anchor=tk.W)
+
+        tk.Checkbutton(
+            e_card,
+            text="Invert Transparency Mask (Keep matched color; erase rest)",
+            variable=self.invert_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8),
+            fg="#7C2D12",
+            command=self._schedule_render,
+        ).pack(anchor=tk.W)
+
+        tk.Checkbutton(
+            e_card,
+            text="Auto-Trim Transparent Borders (Tight Crop on Save)",
+            variable=self.auto_trim_var,
+            bg="#F8FAFC",
+            font=get_sys_font(8, "bold"),
+            fg="#047857",
+            command=self._schedule_render,
+        ).pack(anchor=tk.W)
+
+        # RIGHT PREVIEW CANVAS
+        tb = tk.Frame(right, bg="#E2E8F0", padx=6, pady=4, relief=tk.RAISED, bd=1)
+        tb.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(tb, text="📂 Open JPG/PNG", style="Primary3D.TButton", command=self.browse_input_file).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Label(tb, text="View:", font=get_sys_font(8, "bold"), bg="#E2E8F0").pack(side=tk.LEFT, padx=(2, 2))
+        pv_cb = ttk.Combobox(
+            tb,
+            textvariable=self.preview_mode_var,
+            values=["Checkerboard (Light)", "Checkerboard (Dark)", "Black & White Mask", "Side-by-Side (Orig | PNG)"],
+            state="readonly",
+            font=get_sys_font(8),
+            width=22,
+        )
+        pv_cb.pack(side=tk.LEFT, padx=(0, 6))
+        pv_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_render())
+
+        self.btn_pdf_prev = ttk.Button(tb, text="◀", style="Tool3D.TButton", width=2, command=lambda: self._step_pdf_page(-1))
+        self.btn_pdf_prev.pack(side=tk.LEFT, padx=1)
+        self.lbl_img_info = tk.Label(tb, text="No image loaded", font=get_sys_font(8, "bold"), bg="#E2E8F0", fg="#1E293B")
+        self.lbl_img_info.pack(side=tk.LEFT, padx=4)
+        self.btn_pdf_next = ttk.Button(tb, text="▶", style="Tool3D.TButton", width=2, command=lambda: self._step_pdf_page(1))
+        self.btn_pdf_next.pack(side=tk.LEFT, padx=1)
+
+        btn_cmp = ttk.Button(tb, text="👁 Compare Orig", style="Tool3D.TButton")
+        btn_cmp.pack(side=tk.LEFT, padx=(6, 2))
+        btn_cmp.bind("<ButtonPress-1>", lambda _e: self._set_compare_orig(True))
+        btn_cmp.bind("<ButtonRelease-1>", lambda _e: self._set_compare_orig(False))
+
+        ttk.Button(tb, text="🔍 +", style="Tool3D.TButton", command=lambda: self._adjust_zoom(1.2)).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(tb, text="🔍 -", style="Tool3D.TButton", command=lambda: self._adjust_zoom(0.83)).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(tb, text="Fit", style="Tool3D.TButton", command=self._fit_zoom).pack(side=tk.RIGHT, padx=2)
+
+        c_wrap = tk.Frame(right, bg="#94A3B8")
+        c_wrap.pack(fill=tk.BOTH, expand=True)
+        self.v_scroll = ttk.Scrollbar(c_wrap, orient=tk.VERTICAL)
+        self.v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.h_scroll = ttk.Scrollbar(c_wrap, orient=tk.HORIZONTAL)
+        self.h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.canvas = tk.Canvas(
+            c_wrap,
+            bg="#64748B",
+            cursor="tcross",
+            yscrollcommand=self.v_scroll.set,
+            xscrollcommand=self.h_scroll.set,
+        )
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.v_scroll.config(command=self.canvas.yview)
+        self.h_scroll.config(command=self.canvas.xview)
+
+        self.canvas.bind("<ButtonPress-1>", self._on_canvas_click)
+
+    def _set_compare_orig(self, active: bool):
+        self._compare_original = active
+        self._render_preview()
+
+    def _on_param_changed(self, _val=None):
+        try:
+            self.lbl_sim_val.config(text=f"{int(self.similarity_var.get())}%")
+            self.lbl_rad_val.config(text=f"{int(self.edge_radius_var.get())} px")
+        except Exception:
+            pass
+        self._schedule_render()
+
+    def _update_swatch_and_labels(self):
+        rgb = self.parse_hex_color(self.target_hex_var.get())
+        hx = self.rgb_to_hex(rgb)
+        try:
+            self.lbl_swatch.config(bg=hx)
+            self.lbl_extra_samples.config(text=f"Extra Samples: {len(self.extra_colors)} | Flood Seeds: {len(self.seed_points)}")
+        except Exception:
+            pass
+
+    def _set_target_hex(self, hex_str: str):
+        self.target_hex_var.set(hex_str.upper())
+        self._update_swatch_and_labels()
+        self._schedule_render()
+
+    def _on_hex_changed(self):
+        rgb = self.parse_hex_color(self.target_hex_var.get())
+        self.target_hex_var.set(self.rgb_to_hex(rgb))
+        self._update_swatch_and_labels()
+        self._schedule_render()
+
+    def _pick_color_dialog(self):
+        c = colorchooser.askcolor(color=self.target_hex_var.get(), title="Pick Color to Make Transparent", parent=self)
+        if c and c[1]:
+            if self.add_sample_mode_var.get():
+                rgb = self.parse_hex_color(c[1])
+                if rgb not in self.extra_colors:
+                    self.extra_colors.append(rgb)
+                self._update_swatch_and_labels()
+                self._schedule_render()
+            else:
+                self._set_target_hex(c[1])
+
+    def reset_extra_samples(self):
+        self.extra_colors.clear()
+        self.seed_points.clear()
+        self._update_swatch_and_labels()
+        self._schedule_render()
+
+    def auto_pick_corner_color(self):
+        if not self.source_pil:
+            return
+        im = self.source_pil.convert("RGB")
+        w, h = im.size
+        corners = [
+            im.getpixel((0, 0)),
+            im.getpixel((max(0, w - 1), 0)),
+            im.getpixel((0, max(0, h - 1))),
+            im.getpixel((max(0, w - 1), max(0, h - 1))),
+        ]
+        # Pick most common corner RGB (or median)
+        best = max(set(corners), key=corners.count)
+        self._set_target_hex(self.rgb_to_hex(best))
+
+    def browse_input_file(self):
+        f = filedialog.askopenfilename(
+            title="Select JPG, Image, or PDF to Make Transparent PNG",
+            filetypes=[
+                ("Images & PDF", "*.jpg *.jpeg *.png *.webp *.bmp *.tiff *.tif *.gif *.ico *.pdf"),
+                ("JPEG Images", "*.jpg *.jpeg"),
+                ("All Images", "*.png *.jpg *.jpeg *.webp *.bmp *.tiff *.tif *.gif"),
+                ("PDF Documents", "*.pdf"),
+                ("All Files", "*.*"),
+            ],
+        )
+        if f:
+            self.load_file(f)
+
+    def _step_pdf_page(self, delta: int):
+        if self._fitz_doc is None or self.pdf_page_count <= 1:
+            return
+        np_idx = max(0, min(self.pdf_page_count - 1, self.pdf_page_idx + delta))
+        if np_idx != self.pdf_page_idx:
+            self.pdf_page_idx = np_idx
+            self._load_fitz_page(np_idx)
+
+    def _load_fitz_page(self, idx: int):
+        if self._fitz_doc is None:
+            return
+        page = self._fitz_doc[idx]
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=True)
+        self.source_pil = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+        self.seed_points.clear()
+        self.extra_colors.clear()
+        self.auto_pick_corner_color()
+        self.lbl_img_info.config(text=f"Page {idx + 1}/{self.pdf_page_count} ({pix.width}×{pix.height})")
+        self._fit_zoom()
+
+    def load_file(self, path: str):
+        if not path or not os.path.isfile(path):
+            return
+        self.clear_file()
+        self.file_path = path
+        self.file_path_var.set(path)
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in self.PDF_EXTS:
+                self._fitz_doc = fitz.open(path)
+                self.pdf_page_count = len(self._fitz_doc)
+                self.pdf_page_idx = 0
+                if self.pdf_page_count > 0:
+                    self._load_fitz_page(0)
+            else:
+                with Image.open(path) as im:
+                    self.source_pil = im.convert("RGBA").copy()
+                w, h = self.source_pil.size
+                self.lbl_img_info.config(text=f"{os.path.basename(path)} ({w}×{h} px)")
+                self.auto_pick_corner_color()
+                self._fit_zoom()
+            self.lbl_status.config(
+                text=f"✓ Loaded {os.path.basename(path)}. Click any background pixel or adjust Similarity %.",
+                fg="#047857",
+            )
+        except Exception as e:
+            logger.error(f"TransparentPng load error: {e}")
+            messagebox.showerror("Load Error", f"Could not open image/PDF:\n{e}")
+
+    def clear_file(self):
+        prev_p = self.file_path
+        if self._render_after_id:
+            try:
+                self.after_cancel(self._render_after_id)
+            except Exception:
+                pass
+            self._render_after_id = None
+        if self._fitz_doc is not None:
+            try:
+                self._fitz_doc.close()
+            except Exception:
+                pass
+            self._fitz_doc = None
+        self.file_path = None
+        self.file_path_var.set("")
+        self.source_pil = None
+        self.result_pil = None
+        self.pdf_page_count = 0
+        self.pdf_page_idx = 0
+        self.extra_colors.clear()
+        self.seed_points.clear()
+        self.tk_preview = None
+        try:
+            self.canvas.delete("all")
+            self.canvas.config(scrollregion=(0, 0, 0, 0))
+            self.lbl_img_info.config(text="No image loaded")
+            self._update_swatch_and_labels()
+            self.lbl_status.config(text="Cleared. Open any JPG, PNG, WEBP, or PDF.", fg="#475569")
+        except Exception:
+            pass
+        if self.main_app and getattr(self.main_app, "last_output_path", None) == prev_p:
+            self.main_app.last_output_path = None
+        gc.collect()
+
+    def _fit_zoom(self):
+        if not self.source_pil:
+            return
+        self.canvas.update_idletasks()
+        cw = max(320, self.canvas.winfo_width() - 20)
+        ch = max(240, self.canvas.winfo_height() - 20)
+        is_sbs = self.preview_mode_var.get().startswith("Side-by-Side")
+        src_w = self.source_pil.width * (2 if is_sbs else 1)
+        self.scale = min(cw / max(1, src_w), ch / max(1, self.source_pil.height), 2.0)
+        self.scale = max(0.1, round(self.scale, 3))
+        self._render_preview()
+
+    def _adjust_zoom(self, factor: float):
+        if not self.source_pil:
+            return
+        self.scale = max(0.1, min(6.0, self.scale * factor))
+        self._render_preview()
+
+    def _schedule_render(self, _evt=None):
+        if self._render_after_id:
+            try:
+                self.after_cancel(self._render_after_id)
+            except Exception:
+                pass
+        self._render_after_id = self.after(45, self._render_preview)
+
+    def _on_canvas_click(self, event):
+        if not self.source_pil:
+            return
+        cx = self.canvas.canvasx(event.x)
+        cy = self.canvas.canvasy(event.y)
+        w, h = self.source_pil.size
+        dw = max(1, int(w * self.scale))
+        if self.preview_mode_var.get().startswith("Side-by-Side") and not self._compare_original and cx >= dw + 8:
+            cx = cx - (dw + 8)
+        px = int(cx / max(0.01, self.scale))
+        py = int(cy / max(0.01, self.scale))
+        if not (0 <= px < w and 0 <= py < h):
+            return
+        sampled = self.source_pil.convert("RGB").getpixel((px, py))
+        if self.outer_only_var.get() and (px, py) not in self.seed_points:
+            self.seed_points.append((px, py))
+        if self.add_sample_mode_var.get():
+            if sampled not in self.extra_colors:
+                self.extra_colors.append(sampled)
+            self._update_swatch_and_labels()
+            self._render_preview()
+        else:
+            self.target_hex_var.set(self.rgb_to_hex(sampled))
+            self._update_swatch_and_labels()
+            self._render_preview()
+
+    def _draw_checkerboard(self, w: int, h: int, dark: bool = False):
+        from PIL import Image as PIL_Image, ImageDraw
+        c1 = (45, 52, 64, 255) if dark else (244, 244, 246, 255)
+        c2 = (30, 35, 44, 255) if dark else (210, 214, 220, 255)
+        bg = PIL_Image.new("RGBA", (w, h), c1)
+        cd = ImageDraw.Draw(bg)
+        sq = 12
+        for cy in range(0, h, sq):
+            for cx in range(0, w, sq):
+                if ((cx // sq) + (cy // sq)) % 2 == 1:
+                    cd.rectangle([cx, cy, min(w, cx + sq), min(h, cy + sq)], fill=c2)
+        return bg
+
+    def _render_preview(self):
+        self._render_after_id = None
+        if not self.source_pil:
+            return
+        self.canvas.delete("all")
+        self._update_swatch_and_labels()
+
+        primary = self.parse_hex_color(self.target_hex_var.get())
+        colors = [primary] + list(self.extra_colors)
+        pv_mode = self.preview_mode_var.get()
+        is_mask_view = (pv_mode == "Black & White Mask")
+
+        if self._compare_original:
+            comp = self.source_pil
+        else:
+            comp = self.make_transparent_image(
+                self.source_pil,
+                target_colors=colors,
+                similarity_pct=self.similarity_var.get(),
+                outer_only=self.outer_only_var.get(),
+                seed_points=self.seed_points,
+                smooth_edges=self.smooth_edges_var.get(),
+                edge_radius=self.edge_radius_var.get(),
+                dehalo=self.dehalo_var.get(),
+                invert_mask=self.invert_var.get(),
+                auto_trim=False,  # Keep pixel alignment during preview; trim on Save
+                return_mask_only=is_mask_view,
+            )
+            self.result_pil = comp
+
+        from PIL import Image as PIL_Image
+        resample = getattr(getattr(PIL_Image, "Resampling", PIL_Image), "LANCZOS", 1)
+
+        if pv_mode.startswith("Side-by-Side") and not self._compare_original:
+            dw = max(1, int(self.source_pil.width * self.scale))
+            dh = max(1, int(self.source_pil.height * self.scale))
+            left_im = self.source_pil.resize((dw, dh), resample)
+            right_fg = comp.resize((dw, dh), resample)
+            right_im = PIL_Image.alpha_composite(self._draw_checkerboard(dw, dh, dark=False), right_fg)
+            gap = 8
+            comb = PIL_Image.new("RGBA", (dw * 2 + gap, dh), (100, 116, 139, 255))
+            comb.paste(left_im, (0, 0))
+            comb.paste(right_im, (dw + gap, 0))
+            final_disp = comb
+            disp_w, disp_h = comb.size
+        else:
+            disp_w = max(1, int(comp.width * self.scale))
+            disp_h = max(1, int(comp.height * self.scale))
+            resized = comp.resize((disp_w, disp_h), resample)
+            if is_mask_view or self._compare_original:
+                final_disp = resized
+            else:
+                chk = self._draw_checkerboard(disp_w, disp_h, dark=(pv_mode == "Checkerboard (Dark)"))
+                final_disp = PIL_Image.alpha_composite(chk, resized)
+
+        self.tk_preview = ImageTk.PhotoImage(final_disp)
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self.tk_preview)
+        self.canvas.config(scrollregion=(0, 0, disp_w, disp_h))
+
+    def save_transparent_png(self):
+        if not self.source_pil:
+            messagebox.showwarning("No Image", "Please open a JPG, PNG, WEBP, or PDF first.")
+            return
+
+        primary = self.parse_hex_color(self.target_hex_var.get())
+        colors = [primary] + list(self.extra_colors)
+        fmt_choice = self.export_format_var.get()
+        is_mask = fmt_choice.startswith("Transparency Alpha Mask")
+        ext_map = {
+            "PNG Transparent (.png)": (".png", "PNG"),
+            "WEBP Transparent (.webp)": (".webp", "WEBP"),
+            "TIFF Transparent (.tiff)": (".tiff", "TIFF"),
+            "Transparency Alpha Mask Only (_mask.png)": (".png", "PNG"),
+        }
+        ext, pil_fmt = ext_map.get(fmt_choice, (".png", "PNG"))
+        base_name = os.path.splitext(os.path.basename(self.file_path or "image"))[0]
+        def_name = f"{base_name}_alpha_mask.png" if is_mask else f"{base_name}_transparent{ext}"
+
+        out_p = filedialog.asksaveasfilename(
+            title="Save Transparent Image",
+            initialfile=def_name,
+            defaultextension=ext,
+            filetypes=[(f"{pil_fmt} File", f"*{ext}"), ("All Files", "*.*")],
+        )
+        if not out_p:
+            return
+
+        try:
+            out_img = self.make_transparent_image(
+                self.source_pil,
+                target_colors=colors,
+                similarity_pct=self.similarity_var.get(),
+                outer_only=self.outer_only_var.get(),
+                seed_points=self.seed_points,
+                smooth_edges=self.smooth_edges_var.get(),
+                edge_radius=self.edge_radius_var.get(),
+                dehalo=self.dehalo_var.get(),
+                invert_mask=self.invert_var.get(),
+                auto_trim=bool(self.auto_trim_var.get()) and not is_mask,
+                return_mask_only=is_mask,
+            )
+            if pil_fmt == "WEBP":
+                out_img.save(out_p, format="WEBP", lossless=True, quality=98)
+            else:
+                out_img.save(out_p, format=pil_fmt)
+            if self.main_app and hasattr(self.main_app, "_on_file_output_ready"):
+                self.main_app._on_file_output_ready(out_p)
+            self.lbl_status.config(text=f"✓ Saved: {os.path.basename(out_p)} ({out_img.width}×{out_img.height} RGBA)", fg="#047857")
+            messagebox.showinfo("Transparent PNG Saved", f"✓ Saved successfully:\n{out_p}\nSize: {out_img.width}×{out_img.height} px")
+        except Exception as e:
+            logger.error(f"TransparentPng save error: {e}")
+            messagebox.showerror("Save Error", f"Failed to save transparent PNG:\n{e}")
+
+
+
 # ==========================================
 
 # 6. MAIN APPLICATION GUI (VisualPdfSignerApp)
@@ -16320,6 +17158,11 @@ class VisualPdfSignerApp:
         self.tab_mask = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_mask, text=" 🎭 Mask Maker ")
         self._build_tab_mask(self.tab_mask)
+
+        # 5.6. 🪄 Transparent PNG Tab (JPG / Image / PDF -> Transparent PNG)
+        self.tab_transparent_png = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_transparent_png, text=" 🪄 Transparent PNG ")
+        self._build_tab_transparent_png(self.tab_transparent_png)
 
         # 6. 🔓 Remove Sign Tab (Pro Only - Strip Signatures from PDF)
 
@@ -18225,6 +19068,10 @@ class VisualPdfSignerApp:
     def _build_tab_mask(self, parent):
         self.mask_maker_frame = MaskMakerFrame(parent, main_app=self)
         self.mask_maker_frame.pack(fill=tk.BOTH, expand=True)
+
+    def _build_tab_transparent_png(self, parent):
+        self.transparent_png_frame = TransparentPngFrame(parent, main_app=self)
+        self.transparent_png_frame.pack(fill=tk.BOTH, expand=True)
 
 
     # TAB: 🔓 REMOVE SIGN (Pro Only - Strip Signatures from PDF)
@@ -20256,6 +21103,7 @@ def main():
                 item('🔍 Verify Signatures', _nav('tab_verify')),
                 item('🛠️ PDF Tools Suite', _nav('tab_tools')),
                 item('🎭 Mask Maker (All Formats)', _nav('tab_mask')),
+                item('🪄 Transparent PNG Maker', _nav('tab_transparent_png')),
                 item('✏️ OCR && Edit PDF (TrueEdit)', _nav('tab_ocr_edit')),
                 pystray.Menu.SEPARATOR,
                 item(lambda itm: "🌐 Stop Local API Server" if local_api_server.is_running else "🌐 Start Local API Server", _toggle_server),
