@@ -468,19 +468,26 @@ jobs:
           fi
           ls -la release_assets
 
+      - name: Read Version Metadata
+        id: ver
+        shell: bash
+        run: |
+          VER="$(python3 -c "import json; print(json.load(open('version.json')).get('version', '2.2.0').lstrip('v'))" 2>/dev/null || echo '2.2.0')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
       - name: Publish or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.2.0
-          name: "ABInfo Digital Signer v2.2.0 (Multi-OS & Android)"
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: "ABInfo Digital Signer v${{ steps.ver.outputs.version }} (Multi-OS & Android)"
           draft: false
           prerelease: false
           make_latest: true
           body: |
-            ## ABInfo Digital PDF Signer v2.2.0 (Multi-OS Suite & Android)
+            ## ABInfo Digital PDF Signer v${{ steps.ver.outputs.version }} (Multi-OS Suite & Android)
             Direct download links for official website integration:
-            - **Windows Setup Installer**: [Abinfo_Signer_Windows_Setup.exe](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Windows_Setup.exe)
-            - **Android APK (Mobile Server & Signer)**: [Abinfo_Signer_Android.apk](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Android.apk)
-            - **macOS Disk Image (.dmg)**: [Abinfo_Signer_macOS.dmg](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_macOS.dmg)
-            - **Linux Installer (.deb)**: [Abinfo_Signer_Linux.deb](https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Linux.deb)
+            - **Windows Setup Installer**: [Abinfo_Signer_Windows_Setup.exe](https://github.com/${{ github.repository }}/releases/latest/download/Abinfo_Signer_Windows_Setup.exe)
+            - **Android APK (Mobile Server & Signer)**: [Abinfo_Signer_Android.apk](https://github.com/${{ github.repository }}/releases/latest/download/Abinfo_Signer_Android.apk)
+            - **macOS Disk Image (.dmg)**: [Abinfo_Signer_macOS.dmg](https://github.com/${{ github.repository }}/releases/latest/download/Abinfo_Signer_macOS.dmg)
+            - **Linux Installer (.deb)**: [Abinfo_Signer_Linux.deb](https://github.com/${{ github.repository }}/releases/latest/download/Abinfo_Signer_Linux.deb)
           files: release_assets/*
