@@ -347,7 +347,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'browser_sync') {
 
     // Developer bypass
     if ($license_key === 'ABI-MASTER-PASS') {
-        header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=active&tier=pro');
+        header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=active&id=1&key=ABI-MASTER-PASS&status_val=active&tier=pro&client_email=' . urlencode('sales@a-b-infotech.in') . '&activated_at=' . urlencode(date('Y-m-d H:i:s')) . '&expiredate=never');
         exit;
     }
 
@@ -357,13 +357,14 @@ if (isset($_GET['action']) && $_GET['action'] === 'browser_sync') {
             exit;
         }
 
-        $stmt = $pdo->prepare('SELECT id, status, expiredate, license_tier, activated_at FROM license_keys WHERE license_key = :key LIMIT 1');
+        $stmt = $pdo->prepare('SELECT * FROM license_keys WHERE license_key = :key LIMIT 1');
         $stmt->bindParam(':key', $license_key);
         $stmt->execute();
 
         if ($stmt->rowCount() > 0) {
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             $tier = (!empty($row['license_tier']) && strtolower($row['license_tier']) === 'basic') ? 'basic' : 'pro';
+            $client_email = trim((string)($row['client_email'] ?? $row['email'] ?? $row['customer_email'] ?? $row['user_email'] ?? ''));
 
             // If key status is inactive, activate key and set starting date and time as current system time
             if (strtolower($row['status']) === 'inactive') {
@@ -376,14 +377,25 @@ if (isset($_GET['action']) && $_GET['action'] === 'browser_sync') {
                     $upd->execute([':id' => $row['id']]);
                 }
                 $row['status'] = 'active';
+                $row['activated_at'] = date('Y-m-d H:i:s');
             }
 
+            $exp_val = !empty($row['expiredate']) ? $row['expiredate'] : 'never';
+            $act_val = (string)($row['activated_at'] ?? '');
+            $common_qs = '&id=' . urlencode((string)($row['id'] ?? ''))
+                . '&key=' . urlencode($license_key)
+                . '&status_val=' . urlencode((string)$row['status'])
+                . '&tier=' . urlencode($tier)
+                . '&client_email=' . urlencode($client_email)
+                . '&activated_at=' . urlencode($act_val)
+                . '&expiredate=' . urlencode($exp_val);
+
             if ($row['status'] !== 'active') {
-                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=inactive');
+                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=inactive' . $common_qs);
             } elseif (!empty($row['expiredate']) && $row['expiredate'] !== 'never' && strtotime($row['expiredate']) < time()) {
-                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=expired');
+                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=expired' . $common_qs);
             } else {
-                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=active&tier=' . urlencode($tier));
+                header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=active' . $common_qs);
             }
         } else {
             header('Location: ' . $LOCAL_API_BASE . '/api/sync_callback?status=invalid');
@@ -405,7 +417,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'verify_license') {
     if ($key === 'ABI-MASTER-PASS') {
         echo json_encode([
             'status' => 'active',
+            'id' => 1,
+            'license_key' => 'ABI-MASTER-PASS',
             'tier' => 'pro',
+            'license_tier' => 'pro',
+            'client_email' => 'sales@a-b-infotech.in',
+            'activated_at' => date('Y-m-d H:i:s'),
             'expiredate' => 'never'
         ]);
         exit;
@@ -417,23 +434,44 @@ if (isset($_GET['action']) && $_GET['action'] === 'verify_license') {
             exit;
         }
 
-        $stmt = $pdo->prepare('SELECT status, expiredate, license_tier FROM license_keys WHERE license_key = :key LIMIT 1');
+        $stmt = $pdo->prepare('SELECT * FROM license_keys WHERE license_key = :key LIMIT 1');
         $stmt->bindParam(':key', $key);
         $stmt->execute();
 
         if ($stmt->rowCount() > 0) {
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             $tier = (!empty($row['license_tier']) && strtolower($row['license_tier']) === 'basic') ? 'basic' : 'pro';
+            $client_email = trim((string)($row['client_email'] ?? $row['email'] ?? $row['customer_email'] ?? $row['user_email'] ?? ''));
+            $exp_val = !empty($row['expiredate']) ? $row['expiredate'] : 'never';
 
             if ($row['status'] !== 'active') {
-                echo json_encode(['status' => 'inactive']);
+                echo json_encode([
+                    'status' => 'inactive',
+                    'id' => $row['id'] ?? null,
+                    'tier' => $tier,
+                    'client_email' => $client_email,
+                    'activated_at' => (string)($row['activated_at'] ?? ''),
+                    'expiredate' => $exp_val
+                ]);
             } elseif (!empty($row['expiredate']) && $row['expiredate'] !== 'never' && strtotime($row['expiredate']) < time()) {
-                echo json_encode(['status' => 'expired']);
+                echo json_encode([
+                    'status' => 'expired',
+                    'id' => $row['id'] ?? null,
+                    'tier' => $tier,
+                    'client_email' => $client_email,
+                    'activated_at' => (string)($row['activated_at'] ?? ''),
+                    'expiredate' => $exp_val
+                ]);
             } else {
                 echo json_encode([
                     'status' => 'active',
+                    'id' => $row['id'] ?? null,
+                    'license_key' => $key,
                     'tier' => $tier,
-                    'expiredate' => !empty($row['expiredate']) ? $row['expiredate'] : 'never'
+                    'license_tier' => $tier,
+                    'client_email' => $client_email,
+                    'activated_at' => (string)($row['activated_at'] ?? ''),
+                    'expiredate' => $exp_val
                 ]);
             }
         } else {
@@ -458,7 +496,7 @@ if (isset($_REQUEST['key'])) {
 
     // Developer Bypass
     if ($license_key === 'ABI-MASTER-PASS') {
-        header('Location: ' . $LOCAL_API_BASE . '/api/activate_callback?status=valid&key=ABI-MASTER-PASS&expiredate=never&tier=pro');
+        header('Location: ' . $LOCAL_API_BASE . '/api/activate_callback?status=valid&id=1&key=ABI-MASTER-PASS&status_val=active&expiredate=never&tier=pro&client_email=' . urlencode('sales@a-b-infotech.in') . '&activated_at=' . urlencode(date('Y-m-d H:i:s')));
         exit;
     }
 
@@ -468,13 +506,14 @@ if (isset($_REQUEST['key'])) {
             exit;
         }
 
-        $query = 'SELECT id, status, expiredate, license_tier, activated_at FROM license_keys WHERE license_key = :key LIMIT 1';
+        $query = 'SELECT * FROM license_keys WHERE license_key = :key LIMIT 1';
         $stmt = $pdo->prepare($query);
         $stmt->bindParam(':key', $license_key);
         $stmt->execute();
 
         if ($stmt->rowCount() > 0) {
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            $client_email = trim((string)($row['client_email'] ?? $row['email'] ?? $row['customer_email'] ?? $row['user_email'] ?? ''));
 
             // If key status in database is inactive: activate key and set starting date and time as current system date and time
             if (strtolower($row['status']) === 'inactive') {
@@ -506,12 +545,13 @@ if (isset($_REQUEST['key'])) {
             if (empty($row['activated_at']) || $row['activated_at'] === '0000-00-00 00:00:00') {
                 $upd = $pdo->prepare('UPDATE license_keys SET activated_at = NOW() WHERE id = :id');
                 $upd->execute([':id' => $row['id']]);
+                $row['activated_at'] = date('Y-m-d H:i:s');
             }
 
             $exp_date = !empty($row['expiredate']) ? $row['expiredate'] : 'never';
             $tier = (!empty($row['license_tier']) && strtolower($row['license_tier']) === 'basic') ? 'basic' : 'pro';
 
-            header('Location: ' . $LOCAL_API_BASE . '/api/activate_callback?status=valid&key=' . urlencode($license_key) . '&expiredate=' . urlencode($exp_date) . '&tier=' . urlencode($tier));
+            header('Location: ' . $LOCAL_API_BASE . '/api/activate_callback?status=valid&id=' . urlencode((string)($row['id'] ?? '')) . '&status_val=active&key=' . urlencode($license_key) . '&expiredate=' . urlencode($exp_date) . '&tier=' . urlencode($tier) . '&client_email=' . urlencode($client_email) . '&activated_at=' . urlencode((string)($row['activated_at'] ?? '')));
             exit;
         } else {
             // If license key not found: send error

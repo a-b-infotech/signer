@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import json
 import re
 import subprocess
@@ -80,10 +81,12 @@ def main() -> int:
     ver_data = json.loads(ver_file.read_text(encoding="utf-8"))
     old_ver = str(ver_data["version"])
     new_ver = compute_next_patch_version(old_ver)
-    print(f"Version bump: {old_ver} -> {new_ver}")
+    today_str = date.today().isoformat()
+    print(f"Version bump: {old_ver} -> {new_ver} (release_date -> {today_str})")
 
     targets = [
         (ROOT / "version.json", r'"version":\s*"[^"]+"', f'"version": "{new_ver}"'),
+        (ROOT / "version.json", r'"release_date":\s*"[^"]+"', f'"release_date": "{today_str}"'),
         (ROOT / "installer.iss", r'^#define MyAppVersion "[^"]+"', f'#define MyAppVersion "{new_ver}"'),
         (ROOT / "index.html", r'(id="versionBadge">Version\s+)[^<\s]+', rf'\g<1>{new_ver}'),
         (ROOT / "server_windows.py", r'^APP_VERSION\s*=\s*"[^"]+"', f'APP_VERSION = "{new_ver}"'),
@@ -126,6 +129,39 @@ def main() -> int:
             print("Synced dev/main with new final version.")
         else:
             print(f"Warning: could not sync dev/main: {push_dev.stderr.strip()}")
+
+    print("\n" + "=" * 72)
+    print("MICROSOFT SECURITY INTELLIGENCE PORTAL SUBMISSION DETAILS")
+    print("=" * 72)
+    print("Portal URL      : https://www.microsoft.com/en-us/wdsi/filesubmission")
+    print("Account Type    : Software developer / Software publisher")
+    print("Security Product: Microsoft Defender Antivirus")
+    print("Company Name    : A B INFOTECH")
+    print("What you believe: Incorrectly detected as PUA (or Incorrectly detected as malware/malicious if blocked as malware)")
+    print(f"Release Assets  : Submit BOTH separately from GitHub Release v{new_ver}:")
+    print(f"                  1) Abinfo_Signer_Windows_Setup.exe (Installer)")
+    print(f"                  2) Abinfo_Signer_Offline.exe (Installed/Standalone App)")
+    print("Download Link   : https://github.com/a-b-infotech/signer/releases/latest")
+    print("-" * 72)
+    print("Additional Information (ready to copy):")
+    info_txt = (
+        f"Software Name: A B INFOTECH - Unified Digital Signer & PDF Power Suite v{new_ver} "
+        f"(Release Date: {today_str}). Official Site: https://a-b-infotech.github.io/signer/ | "
+        f"Contact: sales@a-b-infotech.in | +91 7016797720. "
+        f"Purpose: Legitimate commercial enterprise utility for PDF digital signing using Indian CCA-licensed "
+        f"USB cryptographic hardware tokens (PKCS#11: HYP2003, mToken, ProxKey, ePass2003) and PKCS#12 (.pfx/.p12) "
+        f"certificates, plus local PDF OCR, redaction/masking, compression, and merge tools. "
+        f"Build & False Positive Context: Packaged cleanly from signed Python source via PyInstaller (onefile/standalone "
+        f"Abinfo_Signer_Offline.exe) and Inno Setup (Abinfo_Signer_Windows_Setup.exe), Authenticode-signed with our "
+        f"A B INFOTECH code signing certificate. Runs a strictly localhost-bound HTTP API server (127.0.0.1:5000) "
+        f"and stores encrypted license metadata locally for token bridge integration. No obfuscation, adware, "
+        f"bundlers, telemetry, or unauthorized background persistence. False positive PUA/SmartScreen/Defender flag "
+        f"occurs solely due to standard PyInstaller bootloader and localhost port 5000 heuristics. Please analyze and "
+        f"whitelist both Abinfo_Signer_Windows_Setup.exe and Abinfo_Signer_Offline.exe SHA-256 hashes for v{new_ver}."
+    )
+    print(info_txt)
+    print(f"(Character count: {len(info_txt)} / 1900)")
+    print("=" * 72)
     return 0
 
 
