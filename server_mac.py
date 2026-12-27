@@ -1624,26 +1624,45 @@ class DirectDeliveryManager:
         return None
 
     @classmethod
-    def _ensure_cdp_browser(cls, session_dir: str, start_url: str, hide_offscreen: bool = True) -> tuple:
+    def _ensure_cdp_browser(cls, session_dir: str, start_url: str, hide_offscreen: bool = True, app_mode: bool = False) -> tuple:
         """
         Return (port, tabs) reliably for isolated session_dir:
-        - Reuses live CDP browser in <20ms when warm.
-        - Clears stale/zombie non-CDP locks on session_dir so WinError 10061 never occurs.
+        - Normal/background mode (`hide_offscreen=True`) runs genuinely invisible `--headless=new`
+          so ZERO Chrome/Edge window or taskbar button ever appears.
+        - Visible 1-time login (`hide_offscreen=False`) opens clean popup (`--app=...` when `app_mode=True`).
+        - Reuses live CDP browser when mode matches; cleans stale/opposite-mode locks automatically.
         """
         browser = cls.find_browser()
         if not browser:
             raise RuntimeError("Google Chrome / Microsoft Edge / Chromium was not found on this machine.")
         os.makedirs(session_dir, exist_ok=True)
 
+        desired_mode = "headless" if hide_offscreen else "visible"
+        mode_file = os.path.join(session_dir, "abi_browser_mode.txt")
+        existing_mode = ""
+        if os.path.exists(mode_file):
+            try:
+                with open(mode_file, "r", encoding="utf-8", errors="ignore") as mf:
+                    existing_mode = mf.read().strip().lower()
+            except Exception:
+                existing_mode = ""
+
         port = cls._get_running_cdp_port(session_dir)
-        if port:
+        if port and existing_mode == desired_mode:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as r:
                 return port, json.loads(r.read().decode("utf-8"))
 
-        # Clean up any non-CDP lock holding this isolated profile directory
-        if any(os.path.exists(os.path.join(session_dir, lk)) for lk in ("SingletonLock", "DevToolsActivePort", "abi_cdp_port.txt")):
+        # Clean up any non-CDP lock OR opposite visibility mode holding this isolated profile directory
+        if port or any(os.path.exists(os.path.join(session_dir, lk)) for lk in ("SingletonLock", "DevToolsActivePort", "abi_cdp_port.txt")):
             cls._terminate_profile_browser(session_dir)
             time.sleep(0.35)
+
+        if CURRENT_OS == "Windows":
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        elif CURRENT_OS == "Darwin":
+            ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        else:
+            ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         port = cls._pick_free_port()
         args = [
@@ -1656,10 +1675,18 @@ class DirectDeliveryManager:
             "--disable-session-crashed-bubble",
         ]
         if hide_offscreen:
-            args.extend(["--window-size=1024,740", "--window-position=-2400,-2400"])
+            args.extend([
+                "--headless=new",
+                "--disable-gpu",
+                "--window-size=1280,820",
+                f"--user-agent={ua}",
+                start_url,
+            ])
         else:
-            args.extend(["--new-window"])
-        args.append(start_url)
+            if app_mode:
+                args.extend(["--window-size=680,740", f"--app={start_url}"])
+            else:
+                args.extend(["--new-window", start_url])
 
         kw = {}
         if CURRENT_OS == "Windows":
@@ -1668,7 +1695,6 @@ class DirectDeliveryManager:
 
         deadline = time.time() + 16.0
         while time.time() < deadline:
-            # Check requested port OR actual port Chrome wrote into DevToolsActivePort
             check_port = cls._get_running_cdp_port(session_dir) or port
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{check_port}/json/list", timeout=1.0) as r:
@@ -1677,31 +1703,129 @@ class DirectDeliveryManager:
                     try:
                         with open(os.path.join(session_dir, "abi_cdp_port.txt"), "w", encoding="utf-8") as pf:
                             pf.write(str(check_port))
+                        with open(mode_file, "w", encoding="utf-8") as mf:
+                            mf.write(desired_mode)
                     except Exception:
                         pass
                     return check_port, tabs
             except Exception:
                 time.sleep(0.2)
         raise RuntimeError(
-            "Browser debug port did not respond in time. Close any lingering WhatsApp/Webmail popup window and try again."
+            "Browser debug port did not respond in time. Please ensure Chrome/Edge is not blocked and try again."
         )
 
     @classmethod
-    def launch_whatsapp_login(cls) -> int:
-        port, tabs = cls._ensure_cdp_browser(WA_SESSION_DIR, "https://web.whatsapp.com/", hide_offscreen=False)
-        for t in tabs:
-            if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower():
+    def shutdown_background_browsers(cls):
+        """Terminate any invisible background CDP browser instances started by this app."""
+        for sdir in (WA_SESSION_DIR, MAIL_SESSION_DIR):
+            try:
+                cls._terminate_profile_browser(sdir)
+            except Exception:
+                pass
+
+    @classmethod
+    def warmup_whatsapp_background(cls):
+        """
+        Start WhatsApp Web silently in invisible --headless=new background on app launch
+        whenever a 1-time QR login session already exists. Never opens any visible browser.
+        """
+        try:
+            cfg = cls.load_config()
+            if not (cfg.get("wa_logged_in") or cls.is_whatsapp_session_present()):
+                return
+            if not cls.find_browser():
+                return
+            port, tabs = cls._ensure_cdp_browser(WA_SESSION_DIR, "https://web.whatsapp.com/", hide_offscreen=True)
+            tab = next((t for t in tabs if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower()), None)
+            if not tab:
+                tab = next((t for t in tabs if t.get("type") == "page"), None)
+            if not tab or not tab.get("webSocketDebuggerUrl"):
+                return
+            cdp = _MiniCdpClient(tab["webSocketDebuggerUrl"], timeout=10.0)
+            try:
+                cdp.call("Runtime.enable")
+                deadline = time.time() + 25.0
+                while time.time() < deadline:
+                    res = cdp.call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "document.querySelector('#side') ? 'READY' : (document.querySelector('canvas[aria-label*=\"Scan\"], [data-ref] canvas') ? 'QR' : 'LOADING')",
+                            "returnByValue": True,
+                        },
+                    )
+                    st = (res.get("result") or {}).get("value", "LOADING")
+                    if st == "READY":
+                        if not cfg.get("wa_logged_in"):
+                            cfg["wa_logged_in"] = True
+                            cls.save_config(cfg)
+                        logger.info("WhatsApp Web background headless session warm & ready.")
+                        return
+                    if st == "QR":
+                        # Session expired; close headless browser cleanly until user scans 1-time QR
+                        cls._terminate_profile_browser(WA_SESSION_DIR)
+                        return
+                    time.sleep(0.5)
+            finally:
                 try:
-                    cdp = _MiniCdpClient(t["webSocketDebuggerUrl"], timeout=5.0)
-                    win_info = cdp.call("Browser.getWindowForTarget")
-                    cdp.call("Browser.setWindowBounds", {
-                        "windowId": win_info["windowId"],
-                        "bounds": {"left": 80, "top": 60, "width": 1024, "height": 740, "windowState": "normal"},
-                    })
                     cdp.close()
                 except Exception:
                     pass
-                break
+        except Exception as e:
+            logger.debug(f"WhatsApp background warmup skipped: {e}")
+
+    @classmethod
+    def launch_whatsapp_login(cls, on_linked_cb=None) -> int:
+        """
+        Show ONLY clean WhatsApp QR popup (--app=https://web.whatsapp.com/) for 1-time QR scan.
+        Automatically closes the visible QR window once scanned and switches to invisible headless mode!
+        """
+        port, tabs = cls._ensure_cdp_browser(
+            WA_SESSION_DIR, "https://web.whatsapp.com/", hide_offscreen=False, app_mode=True
+        )
+        tab = next((t for t in tabs if t.get("type") == "page" and "whatsapp" in (t.get("url") or "").lower()), None)
+        if not tab:
+            tab = next((t for t in tabs if t.get("type") == "page"), None)
+        if tab and tab.get("webSocketDebuggerUrl"):
+            ws_url = tab["webSocketDebuggerUrl"]
+
+            def _watch_qr_scan():
+                try:
+                    cdp = _MiniCdpClient(ws_url, timeout=10.0)
+                    cdp.call("Runtime.enable")
+                    end_t = time.time() + 180.0
+                    linked = False
+                    while time.time() < end_t:
+                        try:
+                            res = cdp.call(
+                                "Runtime.evaluate",
+                                {"expression": "!!document.querySelector('#side')", "returnByValue": True},
+                            )
+                            if (res.get("result") or {}).get("value"):
+                                linked = True
+                                break
+                        except Exception:
+                            break
+                        time.sleep(1.0)
+                    try:
+                        cdp.close()
+                    except Exception:
+                        pass
+                    if linked:
+                        time.sleep(2.0)  # allow IndexedDB flush before closing QR popup
+                        cfg = cls.load_config()
+                        cfg["wa_logged_in"] = True
+                        cls.save_config(cfg)
+                        cls._terminate_profile_browser(WA_SESSION_DIR)
+                        if on_linked_cb:
+                            try:
+                                on_linked_cb()
+                            except Exception:
+                                pass
+                        cls.warmup_whatsapp_background()
+                except Exception as e:
+                    logger.debug(f"QR watcher finished: {e}")
+
+            threading.Thread(target=_watch_qr_scan, daemon=True).start()
         return port
 
     @classmethod
@@ -1801,14 +1925,12 @@ class DirectDeliveryManager:
 
             if state == "QR":
                 try:
-                    win_info = cdp.call("Browser.getWindowForTarget")
-                    cdp.call("Browser.setWindowBounds", {
-                        "windowId": win_info["windowId"],
-                        "bounds": {"left": 80, "top": 60, "width": 1024, "height": 740, "windowState": "normal"},
-                    })
+                    cdp.close()
                 except Exception:
                     pass
-                raise RuntimeError("WhatsApp session requires QR scan once. Please scan the QR code in the opened window.")
+                cls._terminate_profile_browser(WA_SESSION_DIR)
+                cls.launch_whatsapp_login()
+                raise RuntimeError("1-time WhatsApp QR login required. Scan the QR code in the opened window, then click Send WhatsApp again.")
             if state == "INVALID_PHONE":
                 raise ValueError(f"WhatsApp reported invalid phone number: +{digits}")
             if state != "READY":
@@ -2064,13 +2186,11 @@ class DirectDeliveryManager:
 
             if state == "NEEDS_LOGIN":
                 try:
-                    win_info = cdp.call("Browser.getWindowForTarget")
-                    cdp.call("Browser.setWindowBounds", {
-                        "windowId": win_info["windowId"],
-                        "bounds": {"left": 80, "top": 60, "width": 1024, "height": 740, "windowState": "normal"},
-                    })
+                    cdp.close()
                 except Exception:
                     pass
+                cls._terminate_profile_browser(MAIL_SESSION_DIR)
+                cls.launch_webmail_login(cfg)
                 raise RuntimeError("Webmail session not signed in yet. Sign in once in the opened browser window or Settings -> WhatsApp & Email.")
 
             if state != "COMPOSE_READY":
@@ -2202,424 +2322,6 @@ class DirectDeliveryManager:
                 srv.login(user, pwd)
                 srv.send_message(msg)
         return recips
-
-
-class ToolOnlyOfflineAI:
-    """Strictly Offline AI Command Assistant dedicated EXCLUSIVELY to A B INFOTECH Signer & PDF Power Suite."""
-
-    OFF_TOPIC_HINTS = (
-        "weather", "recipe", "cook", "joke", "poem", "story", "essay", "movie", "song",
-        "cricket", "football", "stock market", "bitcoin", "crypto", "president", "prime minister",
-        "capital of", "who won", "history of", "python tutorial", "javascript code", "html page",
-        "math homework", "solve equation", "translate this paragraph", "girlfriend", "boyfriend",
-    )
-
-    TOOL_TERMS = (
-        "pdf", "sign", "dsc", "token", "pfx", "p12", "pin", "ocr", "edit", "text", "searchable",
-        "mask", "aadhaar", "aadhar", "pan", "phone", "redac", "blur", "pixelate", "cutout",
-        "transparent", "background", "bg", "png", "jpg", "jpeg", "smooth", "similarity", "tolerance",
-        "compress", "merge", "split", "extract", "rotate", "protect", "encrypt", "password",
-        "verify", "remove sign", "strip", "clear", "clean", "close", "open", "load", "save",
-        "whatsapp", "email", "mail", "send", "auto send", "autosend", "login", "qr", "smtp",
-        "hindi", "gujarati", "marathi", "tamil", "telugu", "bengali", "arabic", "english",
-        "photocopy", "boost", "language", "lang", "server", "port 5000", "api", "license",
-        "pro", "tab", "tool", "status", "help", "command", "abinfo", "signer", "setting", "driver",
-        "batch", "stamp", "watermark", "reason", "location", "all pages", "file", "document",
-    )
-
-    OCR_LANG_MAP = {
-        "auto": "Auto (All Languages)",
-        "all": "Auto (All Languages)",
-        "english": "English (eng)",
-        "eng": "English (eng)",
-        "hindi": "Hindi (hin)",
-        "hin": "Hindi (hin)",
-        "gujarati": "Gujarati (guj)",
-        "guj": "Gujarati (guj)",
-        "marathi": "Marathi (mar)",
-        "mar": "Marathi (mar)",
-        "tamil": "Tamil (tam)",
-        "tam": "Tamil (tam)",
-        "telugu": "Telugu (tel)",
-        "tel": "Telugu (tel)",
-        "bengali": "Bengali (ben)",
-        "ben": "Bengali (ben)",
-        "arabic": "Arabic (ara)",
-        "ara": "Arabic (ara)",
-    }
-
-    @classmethod
-    def help_text(cls) -> str:
-        return (
-            "🤖 Offline Tool-Only AI Commands (100% Local • Strict Tool Scope):\n"
-            "• Sign PDF: 'sign pdf', 'open pdf', 'pin 123456', 'reason Approved', 'all pages on'\n"
-            "• OCR & Edit: 'run ocr', 'make searchable pdf', 'set ocr language hindi', 'photocopy boost on', 'search text <word>', 'clear ocr', 'save edited pdf'\n"
-            "• Mask Maker: 'open mask maker', 'mask aadhaar', 'mask pan', 'mask text <word>', 'mask mode blur/pixelate/black/cutout', 'clear mask', 'save masked file'\n"
-            "• Transparent PNG: 'open transparent png', 'make transparent', 'remove background', 'save transparent png', 'clear transparent'\n"
-            "• PDF Tools: 'compress pdf', 'merge pdf', 'verify pdf', 'remove sign', 'rotate pdf 90', 'protect pdf pass123', 'extract pages 1-3'\n"
-            "• Direct Zero-Storage Send:\n"
-            "   - 'whatsapp login' (1-time QR)\n"
-            "   - 'send whatsapp to +919876543210'\n"
-            "   - 'send email to user@example.com'\n"
-            "   - 'auto send whatsapp on/off' | 'auto send email on/off'\n"
-            "• System: 'status', 'detect tokens', 'start server', 'stop server', 'open settings'"
-        )
-
-    @classmethod
-    def is_tool_related(cls, text: str) -> bool:
-        low = (text or "").strip().lower()
-        if not low:
-            return False
-        if any(tok in low for tok in cls.TOOL_TERMS):
-            return True
-        if any(h in low for h in cls.OFF_TOPIC_HINTS):
-            return False
-        return False
-
-    @classmethod
-    def _switch_tab(cls, app, tab_widget):
-        try:
-            app.notebook.select(tab_widget)
-            return True
-        except Exception:
-            return False
-
-    @classmethod
-    def execute(cls, app, raw_command: str) -> str:
-        cmd = (raw_command or "").strip()
-        if not cmd:
-            return "Please enter a tool command. Type 'help' to see available commands."
-
-        low = cmd.lower()
-        if not cls.is_tool_related(low) or (any(h in low for h in cls.OFF_TOPIC_HINTS) and not any(k in low for k in ("pdf", "sign", "ocr", "mask", "whatsapp", "email"))):
-            return (
-                "🔒 Tool-Only Offline AI: Sorry, I only execute commands and answer questions for "
-                "A B INFOTECH Signer & PDF Power Suite. I cannot process general off-tool requests.\n\n"
-                "Try: 'help', 'status', 'run ocr', 'mask aadhaar', 'clear ocr', 'sign pdf', "
-                "'send whatsapp to +91XXXXXXXXXX', or 'send email to name@domain.com'."
-            )
-
-        if low in ("help", "commands", "?", "what can you do", "menu"):
-            return cls.help_text()
-
-        if any(p in low for p in ("status", "current file", "what file", "info")):
-            cand = app._resolve_send_candidate_path()
-            cfg = DirectDeliveryManager.load_config()
-            wa_ok = cfg.get("wa_logged_in") or DirectDeliveryManager.is_whatsapp_session_present()
-            mode = (cfg.get("email_auth_mode") or "smtp").upper()
-            em_ok = (bool(cfg.get("smtp_user") and cfg.get("smtp_pass")) if mode == "SMTP" else (cfg.get("webmail_logged_in") or DirectDeliveryManager.is_webmail_session_present() or bool(cfg.get("webmail_user"))))
-            tier = LicenseManager.get_tier_label() if hasattr(LicenseManager, "get_tier_label") else "Active"
-            reg_email = LicenseManager.get_effective_client_email() if hasattr(LicenseManager, "get_effective_client_email") else "sales@a-b-infotech.in"
-            return (
-                f"📊 Application Status:\n"
-                f"• License Tier: {tier}\n"
-                f"• Client Email: {reg_email}\n"
-                f"• Latest/Active File: {cand if cand else 'None loaded'}\n"
-                f"• OCR Editor Doc: {os.path.basename(app.virtual_editor.pdf_path) if getattr(app, 'virtual_editor', None) and app.virtual_editor.pdf_path else 'Empty'}\n"
-                f"• WhatsApp Session: {'Ready (1-Time QR Linked)' if wa_ok else 'Needs 1-Time QR Login (in Settings)'}\n"
-                f"• Email Client ({mode}): {'Configured' if em_ok else 'Configure in Settings -> WhatsApp & Email'}\n"
-                f"• Auto-Send: WhatsApp={'ON' if app.auto_send_wa_var.get() else 'OFF'} | Email={'ON' if app.auto_send_email_var.get() else 'OFF'}"
-            )
-
-        if ("clear" in low or "remove" in low or "clean" in low or "close" in low) and any(k in low for k in ("ocr", "editor", "virtual")):
-            if not LicenseManager.is_pro() or not hasattr(app, "virtual_editor"):
-                return "⚠️ OCR & Edit is only available in Pro Edition."
-            app.virtual_editor.clear_pdf()
-            return "✓ Cleared all OCR text spans, form fields, annotations, search results, and closed the PDF from memory."
-
-        if "clear all" in low or ("clear" in low and "everything" in low):
-            for fn in ("_clear_single_pdf", "_clear_verify_pdf", "_clear_tool_pdf", "_clear_remove_sign_pdf"):
-                if hasattr(app, fn):
-                    try:
-                        getattr(app, fn)()
-                    except Exception:
-                        pass
-            if hasattr(app, "virtual_editor") and hasattr(app.virtual_editor, "clear_pdf"):
-                app.virtual_editor.clear_pdf()
-            if hasattr(app, "mask_maker_frame") and hasattr(app.mask_maker_frame, "clear_file"):
-                app.mask_maker_frame.clear_file()
-            if hasattr(app, "transparent_png_frame") and hasattr(app.transparent_png_frame, "clear_file"):
-                app.transparent_png_frame.clear_file()
-            app.last_output_path = None
-            return "✓ Cleared loaded documents, previews, OCR spans, and masks across all tabs."
-
-        if ("whatsapp" in low and "login" in low) or ("qr" in low and ("whatsapp" in low or "login" in low)):
-            app._launch_whatsapp_qr_login()
-            return "🔐 Opening browser for 1-time WhatsApp Web QR login. Scan once and keep linked."
-
-        if ("email" in low or "mail" in low) and ("login" in low or "setup" in low or "setting" in low):
-            app.root.after(50, lambda: app.open_settings_dialog(initial_tab="delivery"))
-            return "⚙️ Opening Settings -> WhatsApp & Email setup..."
-
-        if "auto send" in low or "autosend" in low:
-            enable = any(w in low for w in ("on", "enable", "true", "start", "yes"))
-            disable = any(w in low for w in ("off", "disable", "false", "stop", "no"))
-            val = True if enable else (False if disable else True)
-            if "whatsapp" in low or "wa" in low:
-                app.auto_send_wa_var.set(val)
-                app._save_delivery_vars_to_disk()
-                return f"✓ Auto-Send WhatsApp after Sign/Save set to {'ON' if val else 'OFF'}."
-            if "email" in low or "mail" in low:
-                app.auto_send_email_var.set(val)
-                app._save_delivery_vars_to_disk()
-                return f"✓ Auto-Send Email after Sign/Save set to {'ON' if val else 'OFF'}."
-            app.auto_send_wa_var.set(val)
-            app.auto_send_email_var.set(val)
-            app._save_delivery_vars_to_disk()
-            return f"✓ Auto-Send (WhatsApp & Email) set to {'ON' if val else 'OFF'}."
-
-        if "send" in low and ("whatsapp" in low or "wa" in low):
-            phone_m = re.search(r"(\+?\d[\d\s\-]{7,18}\d)", cmd)
-            phone = phone_m.group(1).strip() if phone_m else None
-            path_m = re.search(r'["\']([A-Za-z]:\\[^"\']+|/[^"\']+)["\']', cmd)
-            fpath = path_m.group(1) if path_m else None
-            return app._send_file_whatsapp(file_path=fpath, phone_override=phone, from_ai=True)
-
-        if "send" in low and ("email" in low or "mail" in low):
-            email_m = re.search(r"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})", cmd)
-            to_addr = email_m.group(1) if email_m else None
-            subj_m = re.search(r"subject\s+(.+)$", cmd, flags=re.IGNORECASE)
-            subj = subj_m.group(1).strip() if subj_m else None
-            path_m = re.search(r'["\']([A-Za-z]:\\[^"\']+|/[^"\']+)["\']', cmd)
-            fpath = path_m.group(1) if path_m else None
-            return app._send_file_email(file_path=fpath, to_override=to_addr, subject_override=subj, from_ai=True)
-
-        for k, label in cls.OCR_LANG_MAP.items():
-            if ("lang" in low or "ocr" in low) and re.search(rf"\b{k}\b", low):
-                if hasattr(app, "virtual_editor"):
-                    app.virtual_editor.ocr_lang_var.set(label)
-                    cls._switch_tab(app, app.tab_ocr_edit)
-                    if "run" in low or "scan" in low:
-                        app.virtual_editor.scan_and_detect_text(force_ocr=True)
-                        return f"✓ OCR Language set to '{label}' and OCR scan triggered."
-                    return f"✓ OCR Language set to '{label}'."
-
-        if "photocopy" in low or ("boost" in low and "ocr" in low):
-            if hasattr(app, "virtual_editor"):
-                val = not any(w in low for w in ("off", "disable", "false"))
-                app.virtual_editor.ocr_boost_var.set(val)
-                return f"✓ OCR Photocopy Boost set to {'ON' if val else 'OFF'}."
-
-        if ("run ocr" in low or "scan ocr" in low or "scan text" in low or "ocr page" in low) and "searchable" not in low:
-            if not LicenseManager.is_pro():
-                return "🔒 OCR & Edit requires Pro Edition."
-            cls._switch_tab(app, app.tab_ocr_edit)
-            if not app.virtual_editor.doc:
-                return "⚠️ No PDF loaded in OCR & Edit. Use 'open pdf' or load from Sign PDF first."
-            app.virtual_editor.scan_and_detect_text(force_ocr=True)
-            return "✓ OCR scan completed on current page."
-
-        if "searchable" in low:
-            if not LicenseManager.is_pro():
-                return "🔒 OCR & Edit requires Pro Edition."
-            cls._switch_tab(app, app.tab_ocr_edit)
-            if not app.virtual_editor.doc:
-                return "⚠️ No PDF loaded in OCR & Edit."
-            app.root.after(50, app.virtual_editor.make_document_searchable)
-            return "📑 Converting current PDF into a full searchable PDF (progress dialog launched)..."
-
-        if low.startswith("search text ") or low.startswith("find text "):
-            q = re.sub(r"^(search|find)\s+text\s+", "", cmd, flags=re.IGNORECASE).strip()
-            if hasattr(app, "virtual_editor"):
-                cls._switch_tab(app, app.tab_ocr_edit)
-                app.virtual_editor.ocr_search_var.set(q)
-                app.virtual_editor.perform_ocr_search()
-                return f"🔍 Searched OCR & Edit document for: '{q}'."
-
-        if "save edited" in low or ("save" in low and "ocr" in low):
-            if hasattr(app, "virtual_editor"):
-                cls._switch_tab(app, app.tab_ocr_edit)
-                app.root.after(50, app.virtual_editor.save_edited_pdf)
-                return "💾 Opening Save dialog for edited PDF..."
-
-        if "mask" in low and ("aadhaar" in low or "aadhar" in low):
-            cls._switch_tab(app, app.tab_mask)
-            if not app.mask_maker_frame.pages_pil:
-                return "⚠️ Open an image/DOCX/PDF in Mask Maker first ('open mask')."
-            app.mask_maker_frame.auto_mask_pattern("aadhaar")
-            return "🪪 Applied Aadhaar (8-digit PII) mask on loaded document."
-
-        if "mask" in low and ("pan" in low or "phone" in low or "mobile" in low):
-            cls._switch_tab(app, app.tab_mask)
-            if not app.mask_maker_frame.pages_pil:
-                return "⚠️ Open a file in Mask Maker first."
-            app.mask_maker_frame.auto_mask_pattern("pan_phone")
-            return "💳 Applied PAN / Phone PII mask on loaded document."
-
-        if "mask mode" in low or (
-            "mask" in low and any(m in low for m in ("blur", "pixelate", "black", "white", "cutout", "crosshatch"))
-        ):
-            cls._switch_tab(app, app.tab_mask)
-            mode_map = {
-                "blur": "Blur",
-                "pixel": "Pixelate",
-                "black": "Black Solid",
-                "white": "White Solid",
-                "cutout": "Transparent Cutout",
-                "crosshatch": "Crosshatch (XXXX)",
-            }
-            for k, val in mode_map.items():
-                if k in low:
-                    app.mask_maker_frame.mode_var.set(val)
-                    app.mask_maker_frame._render_preview()
-                    return f"🎭 Mask mode changed to '{val}'."
-
-        m_kw = re.search(r"(?:mask\s+(?:text|keyword|word)|hide\s+text)\s+(.+)$", cmd, flags=re.IGNORECASE)
-        if m_kw:
-            kw = m_kw.group(1).strip().strip("\"'")
-            cls._switch_tab(app, app.tab_mask)
-            app.mask_maker_frame.search_keyword_var.set(kw)
-            if app.mask_maker_frame.pages_pil:
-                app.mask_maker_frame.auto_mask_keyword()
-                return f"🔎 Masked keyword '{kw}' in Mask Maker."
-            return f"🔎 Set mask keyword '{kw}'. Open a file in Mask Maker to apply."
-
-        if ("clear" in low or "reset" in low) and "mask" in low:
-            if hasattr(app, "mask_maker_frame"):
-                app.mask_maker_frame.clear_file()
-                return "🧹 Cleared Mask Maker file and all mask regions."
-
-        if "save mask" in low or "save masked" in low:
-            cls._switch_tab(app, app.tab_mask)
-            app.root.after(50, app.mask_maker_frame.save_masked_output)
-            return "💾 Opening Save dialog for masked file..."
-
-        if any(k in low for k in ("transparent", "remove background", "remove bg", "jpg to png")):
-            if hasattr(app, "tab_transparent_png"):
-                cls._switch_tab(app, app.tab_transparent_png)
-            if ("clear" in low or "reset" in low) and hasattr(app, "transparent_png_frame"):
-                app.transparent_png_frame.clear_file()
-                return "🧹 Cleared Transparent PNG tool."
-            if "save" in low and hasattr(app, "transparent_png_frame"):
-                app.root.after(50, app.transparent_png_frame.save_transparent_png)
-                return "💾 Opening Save dialog for Transparent PNG..."
-            if hasattr(app, "transparent_png_frame") and app.transparent_png_frame.source_pil:
-                app.transparent_png_frame._render_preview()
-                return "🪄 Switched to Transparent PNG Maker and refreshed transparency preview."
-            return "🪄 Switched to Transparent PNG Maker tab. Click 'Open JPG/PNG' or say 'save transparent png'."
-
-        pin_m = re.search(r"\bpin\s*[:=]?\s*(\S+)", cmd, flags=re.IGNORECASE)
-        if pin_m:
-            app.pin_var.set(pin_m.group(1))
-            if "sign" not in low:
-                return "✓ Token PIN updated in Sign PDF tab."
-
-        reason_m = re.search(r"\breason\s*[:=]?\s*[\"']?([^\"'\n]+)", cmd, flags=re.IGNORECASE)
-        if reason_m and "sign" not in low.replace("reason", ""):
-            app.sign_reason_var.set(reason_m.group(1).strip())
-            return f"✓ Signature reason updated to: '{app.sign_reason_var.get()}'."
-
-        if "sign all pages" in low or "all pages" in low:
-            val = not any(w in low for w in ("off", "disable", "false"))
-            app.sign_all_pages_var.set(val)
-            return f"✓ Sign All Pages set to {'ON' if val else 'OFF'}."
-
-        if any(p in low for p in ("sign pdf", "sign document", "start sign", "sign now")):
-            cls._switch_tab(app, app.tab_sign)
-            if not app.single_pdf_path_var.get().strip():
-                return "⚠️ Please select a PDF to sign in Tab 1 (or say 'open pdf')."
-            if not app.signature_areas:
-                return "⚠️ Draw at least one signature box on Tab 1 preview before signing."
-            app.root.after(50, app.start_signing)
-            return "🚀 Triggered digital signing workflow! Follow any Save dialog / Token prompt if requested."
-
-        if "remove sign" in low or "strip sign" in low or "unsign" in low:
-            if not LicenseManager.is_pro():
-                return "🔒 Remove Sign requires Pro Edition."
-            cls._switch_tab(app, app.tab_remove_sign)
-            if "keep stamp on" in low:
-                app.keep_visual_stamp_var.set(True)
-            elif "keep stamp off" in low:
-                app.keep_visual_stamp_var.set(False)
-            if app.remove_sign_path_var.get().strip():
-                app.root.after(50, app.exec_remove_signatures)
-                return "🔓 Triggered signature removal workflow..."
-            return "ℹ️ Switched to Remove Sign tab. Browse a signed PDF to remove its signature."
-
-        rot_m = re.search(r"\brotate(?:\s+pdf)?\s+(90|180|270)\b", low)
-        if rot_m:
-            cls._switch_tab(app, app.tab_tools)
-            app.tool_rot_var.set(int(rot_m.group(1)))
-            if app.tool_pdf_path_var.get().strip():
-                app.root.after(50, app.exec_rotate_pdf)
-                return f"🔄 Triggered rotate by {rot_m.group(1)}°..."
-            return f"✓ Set rotation angle to {rot_m.group(1)}° on PDF Tools tab. Select a PDF to rotate."
-
-        prot_m = re.search(r"\bprotect\s+(?:pdf\s+)?(\S+)", cmd, flags=re.IGNORECASE)
-        if prot_m:
-            cls._switch_tab(app, app.tab_tools)
-            app.tool_pass_var.set(prot_m.group(1))
-            if app.tool_pdf_path_var.get().strip():
-                app.root.after(50, app.exec_protect_pdf)
-                return "🔐 Triggered PDF password protection..."
-            return "✓ Set protection password on PDF Tools tab. Select a PDF first."
-
-        ext_m = re.search(r"\bextract\s+(?:pages?\s+)?([0-9,\-\s]+)", low)
-        if ext_m:
-            cls._switch_tab(app, app.tab_tools)
-            app.tool_extract_var.set(ext_m.group(1).strip())
-            if app.tool_pdf_path_var.get().strip():
-                app.root.after(50, app.exec_extract_pages)
-                return f"📄 Triggered page extraction ({ext_m.group(1).strip()})..."
-            return f"✓ Set extract page range '{ext_m.group(1).strip()}' on PDF Tools tab."
-
-        if "verify" in low:
-            cls._switch_tab(app, app.tab_verify)
-            if app.verify_path_var.get().strip():
-                app.exec_verify()
-                return "🛡️ Executed signature verification."
-            return "ℹ️ Switched to Verify tab. Open a signed PDF to inspect."
-
-        if "compress" in low:
-            cls._switch_tab(app, app.tab_compress)
-            if hasattr(app, "compress_path_var") and app.compress_path_var.get().strip():
-                app.root.after(50, app.exec_compress)
-                return "🗜️ Triggered PDF compression..."
-            return "ℹ️ Switched to Compress tab. Select a PDF to compress."
-
-        if "merge" in low:
-            cls._switch_tab(app, app.tab_merge)
-            return "ℹ️ Switched to Merge tab. Add files and click Merge Documents."
-
-        if "detect token" in low or "refresh token" in low or "scan token" in low:
-            if hasattr(app, "detect_tokens"):
-                app.detect_tokens()
-                return "🔌 Re-scanned hardware token slots."
-
-        if "start server" in low or "start api" in low:
-            if hasattr(app, "start_api_server"):
-                app.start_api_server()
-                return "🌐 Local API Server (port 5000) start triggered."
-
-        if "stop server" in low or "stop api" in low:
-            if hasattr(app, "stop_api_server"):
-                app.stop_api_server()
-                return "🛑 Local API Server stopped."
-
-        if "open setting" in low or low == "settings":
-            if hasattr(app, "open_settings_dialog"):
-                app.root.after(50, app.open_settings_dialog)
-                return "⚙️ Opening Settings & Drivers window..."
-
-        if "open pdf" in low or "browse pdf" in low:
-            cls._switch_tab(app, app.tab_sign)
-            app.root.after(50, app.browse_single_pdf)
-            return "📂 Opening PDF file chooser..."
-
-        if "open mask" in low:
-            cls._switch_tab(app, app.tab_mask)
-            return "🎭 Switched to Mask Maker tab."
-
-        if "open ocr" in low:
-            if not LicenseManager.is_pro():
-                return "🔒 OCR & Edit requires Pro Edition."
-            cls._switch_tab(app, app.tab_ocr_edit)
-            return "📖 Switched to OCR & Edit tab."
-
-        return (
-            "🤖 I understood this relates to A B INFOTECH Signer, but couldn't match an exact action.\n"
-            "Type 'help' to see supported commands (sign, ocr, mask, compress, merge, verify, remove sign, whatsapp, email)."
-        )
 
 
 # Screen-adaptive layout helpers (works cleanly on 7-inch 800x480/1024x600 up to Retina/4K displays)
@@ -13196,7 +12898,7 @@ class SettingsDialog:
         # 1. WhatsApp Direct Card
         wa_card = tk.Frame(parent, bg="#F0FDF4", relief=tk.SOLID, bd=1, padx=10, pady=8)
         wa_card.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(wa_card, text="📲 WhatsApp Direct Client (1-Time QR Login • Fast SPA Session)", font=get_sys_font(9, "bold"), fg="#166534", bg="#F0FDF4").pack(anchor=tk.W)
+        tk.Label(wa_card, text="📲 WhatsApp Direct Client (Invisible Background • 1-Time QR Only)", font=get_sys_font(9, "bold"), fg="#166534", bg="#F0FDF4").pack(anchor=tk.W)
         self.lbl_wa_session_status = tk.Label(wa_card, text="", font=get_sys_font(8, "bold"), bg="#F0FDF4", justify="left")
         self.lbl_wa_session_status.pack(anchor=tk.W, pady=(2, 6))
 
@@ -15392,8 +15094,6 @@ class VisualPdfSignerApp:
 
         load_signature_settings(self)
         self.last_output_path = None
-        self._ai_chat_history = []
-        self.ai_chat_win = None
         self._delivery_cfg = DirectDeliveryManager.load_config()
         self.wa_phone_var = tk.StringVar(value=self._delivery_cfg.get("wa_phone", ""))
         self.wa_cc_var = tk.StringVar(value=self._delivery_cfg.get("wa_country_code", "91"))
@@ -15928,7 +15628,6 @@ class VisualPdfSignerApp:
 
         ttk.Button(btn_box, text="💬 Help" if is_compact else "💬 WhatsApp: +91 7016797720", style="Tool3D.TButton", command=self.open_whatsapp).pack(side=tk.LEFT, padx=b_pad)
 
-        ttk.Button(btn_box, text="🤖 AI" if is_compact else "🤖 AI Chat", style="Tool3D.TButton", command=self.open_ai_chat_popup).pack(side=tk.LEFT, padx=b_pad)
         ttk.Button(btn_box, text="⚙️ Settings", style="Tool3D.TButton", command=self.open_settings_dialog).pack(side=tk.LEFT, padx=b_pad)
 
         ttk.Button(btn_box, text="🫥 Bg" if is_tiny else "🫥 Background", style="Tool3D.TButton", command=self.hide_window).pack(side=tk.LEFT, padx=b_pad)
@@ -18181,10 +17880,17 @@ class VisualPdfSignerApp:
 
     def _launch_whatsapp_qr_login(self):
         try:
-            DirectDeliveryManager.launch_whatsapp_login()
+            def _on_linked():
+                self._delivery_cfg["wa_logged_in"] = True
+                try:
+                    self.root.after(0, self._refresh_delivery_badges)
+                except Exception:
+                    pass
+
+            DirectDeliveryManager.launch_whatsapp_login(on_linked_cb=_on_linked)
             if hasattr(self, "lbl_wa_session_status") and self.lbl_wa_session_status.winfo_exists():
                 self.lbl_wa_session_status.config(
-                    text="🔐 Browser opened for QR scan. Scan once to enable instant background sending.",
+                    text="🔐 QR window opened. Scan once — it will auto-close and run invisibly in background.",
                     fg="#0284C7",
                 )
         except Exception as e:
@@ -18366,15 +18072,13 @@ class VisualPdfSignerApp:
                     fpath, phone, caption=f"Document: {os.path.basename(fpath)}", cfg=cfg
                 )
                 self._delivery_cfg["wa_logged_in"] = True
-                self.root.after(0, lambda: (
-                    self._refresh_delivery_badges(),
-                    self._append_ai_message("AI Tool Bot", f"✓ WhatsApp file sent hands-free to +{digits}: {os.path.basename(fpath)} (zero file storage)."),
-                ))
+                logger.info(f"WhatsApp file sent hands-free to +{digits}: {os.path.basename(fpath)}")
+                self.root.after(0, self._refresh_delivery_badges)
                 if not silent and not from_ai:
                     self.root.after(0, lambda: messagebox.showinfo("WhatsApp Sent", f"✓ Sent directly:\n• File: {os.path.basename(fpath)}\n• Mobile No.: +{digits}\n• Stored Copies: None (zero file storage)"))
             except Exception as ex:
                 err_txt = str(ex)
-                self.root.after(0, lambda: self._append_ai_message("AI Tool Bot", f"❌ WhatsApp send error: {err_txt}"))
+                logger.error(f"WhatsApp send error: {err_txt}")
                 if not silent and not from_ai:
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("WhatsApp Direct Send Failed", m))
 
@@ -18427,15 +18131,13 @@ class VisualPdfSignerApp:
                 recips = DirectDeliveryManager.send_email_direct(
                     fpath, to_addrs=to_addr, subject=subj_val, cfg=cfg
                 )
-                self.root.after(0, lambda: (
-                    self._refresh_delivery_badges(),
-                    self._append_ai_message("AI Tool Bot", f"✓ Email sent hands-free ({mode.upper()}) to {', '.join(recips)}: {os.path.basename(fpath)} (zero file storage)."),
-                ))
+                logger.info(f"Email sent hands-free ({mode.upper()}) to {', '.join(recips)}: {os.path.basename(fpath)}")
+                self.root.after(0, self._refresh_delivery_badges)
                 if not silent and not from_ai:
                     self.root.after(0, lambda: messagebox.showinfo("Email Sent", f"✓ Sent directly ({mode.upper()}):\n• File: {os.path.basename(fpath)}\n• To: {', '.join(recips)}\n• Stored Copies: None (zero file storage)"))
             except Exception as ex:
                 err_txt = str(ex)
-                self.root.after(0, lambda: self._append_ai_message("AI Tool Bot", f"❌ Email send error: {err_txt}"))
+                logger.error(f"Email send error: {err_txt}")
                 if not silent and not from_ai:
                     self.root.after(0, lambda m=err_txt: messagebox.showerror("Email Direct Send Failed", m))
 
@@ -18449,125 +18151,6 @@ class VisualPdfSignerApp:
             self._send_file_whatsapp(file_path=out_path, silent=True)
         if self.auto_send_email_var.get() and self.email_to_var.get().strip():
             self._send_file_email(file_path=out_path, silent=True)
-
-    def _append_ai_message(self, speaker: str, message: str):
-        self._ai_chat_history.append((speaker, message))
-        if not hasattr(self, "ai_chat_log"):
-            return
-        try:
-            if not self.ai_chat_log.winfo_exists():
-                return
-            self.ai_chat_log.config(state=tk.NORMAL)
-            tag = "user" if speaker == "You" else ("err" if message.startswith(("❌", "⚠️", "🔒")) else "bot")
-            self.ai_chat_log.insert(tk.END, f"\n{speaker}: ", ("bold_" + tag,))
-            self.ai_chat_log.insert(tk.END, f"{message}\n", (tag,))
-            self.ai_chat_log.see(tk.END)
-            self.ai_chat_log.config(state=tk.DISABLED)
-        except Exception:
-            pass
-
-    def _clear_ai_chat(self):
-        self._ai_chat_history.clear()
-        if hasattr(self, "ai_chat_log") and self.ai_chat_log.winfo_exists():
-            self.ai_chat_log.config(state=tk.NORMAL)
-            self.ai_chat_log.delete("1.0", tk.END)
-            self.ai_chat_log.config(state=tk.DISABLED)
-        self._append_ai_message(
-            "AI Tool Bot",
-            "🤖 Chat cleared (RAM-only). Ask any command for A B INFOTECH Signer, OCR, Mask Maker, or Direct WhatsApp/Email Send. Type 'help' for examples.",
-        )
-
-    def _on_ai_send_command(self, preset_cmd=None):
-        if preset_cmd is not None:
-            text = preset_cmd
-        else:
-            text = self.ai_input_var.get().strip()
-            self.ai_input_var.set("")
-        if not text:
-            return
-        self._append_ai_message("You", text)
-        reply = ToolOnlyOfflineAI.execute(self, text)
-        self._append_ai_message("AI Tool Bot", reply)
-
-    def open_ai_chat_popup(self):
-        """Open AI Chat strictly inside a clean standalone popup window (NOT inside a notebook tab)."""
-        if hasattr(self, "ai_chat_win") and self.ai_chat_win is not None:
-            try:
-                if self.ai_chat_win.winfo_exists():
-                    self.ai_chat_win.deiconify()
-                    self.ai_chat_win.lift()
-                    self.ai_chat_win.focus_force()
-                    return
-            except Exception:
-                pass
-
-        win = tk.Toplevel(self.root)
-        self.ai_chat_win = win
-        win.title("🤖 Offline Tool-Only AI Assistant — A B INFOTECH")
-        if CURRENT_OS != "Windows":
-            _apply_responsive_window(win, 700, 520, 340, 280)
-        else:
-            win.geometry("700x520")
-            win.minsize(460, 360)
-        win.transient(self.root)
-        apply_app_icon(win)
-
-        outer = tk.Frame(win, bg="#FFFFFF", padx=10, pady=8)
-        outer.pack(fill=tk.BOTH, expand=True)
-
-        hdr = tk.Frame(outer, bg="#0F172A", padx=10, pady=7)
-        hdr.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(hdr, text="🤖 Offline Tool-Only AI Chat", font=get_sys_font(10, "bold"), fg="#FFFFFF", bg="#0F172A").pack(side=tk.LEFT)
-        tk.Label(hdr, text="100% Offline • Tool Only", font=get_sys_font(8, "bold"), fg="#34D399", bg="#0F172A").pack(side=tk.RIGHT)
-
-        chips = tk.Frame(outer, bg="#F8FAFC", padx=4, pady=4, relief=tk.SOLID, bd=1)
-        chips.pack(fill=tk.X, pady=(0, 6))
-        for label, cmd_txt in [
-            ("❓ Help", "help"), ("📊 Status", "status"), ("🔍 Run OCR", "run ocr"),
-            ("🧹 Clear OCR", "clear ocr"), ("🪪 Mask Aadhaar", "mask aadhaar"),
-            ("🚀 Sign", "sign pdf"), ("📲 WA", "send whatsapp"),
-            ("📧 Email", "send email"), ("🧹 Clear", "__CLEAR__"),
-        ]:
-            act = self._clear_ai_chat if cmd_txt == "__CLEAR__" else (lambda c=cmd_txt: self._on_ai_send_command(c))
-            ttk.Button(chips, text=label, style="Tool3D.TButton", command=act).pack(side=tk.LEFT, padx=2, pady=1)
-
-        chat_wrap = tk.Frame(outer, bg="#F8FAFC", relief=tk.SOLID, bd=1)
-        chat_wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
-        ch_scr = ttk.Scrollbar(chat_wrap, orient=tk.VERTICAL)
-        ch_scr.pack(side=tk.RIGHT, fill=tk.Y)
-        self.ai_chat_log = tk.Text(chat_wrap, wrap=tk.WORD, font=get_sys_font(9), bg="#F8FAFC", fg="#0F172A", bd=0, padx=10, pady=8, yscrollcommand=ch_scr.set)
-        self.ai_chat_log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        ch_scr.config(command=self.ai_chat_log.yview)
-        self.ai_chat_log.tag_configure("bold_user", font=get_sys_font(9, "bold"), foreground="#1D4ED8")
-        self.ai_chat_log.tag_configure("user", font=get_sys_font(9), foreground="#1E293B")
-        self.ai_chat_log.tag_configure("bold_bot", font=get_sys_font(9, "bold"), foreground="#047857")
-        self.ai_chat_log.tag_configure("bot", font=get_sys_font(9), foreground="#0F172A")
-        self.ai_chat_log.tag_configure("bold_err", font=get_sys_font(9, "bold"), foreground="#B91C1C")
-        self.ai_chat_log.tag_configure("err", font=get_sys_font(9), foreground="#991B1B")
-        self.ai_chat_log.config(state=tk.DISABLED)
-
-        if not self._ai_chat_history:
-            self._ai_chat_history.append((
-                "AI Tool Bot",
-                "Welcome! I am your offline AI assistant built strictly for A B INFOTECH Signer & PDF Power Suite.\n"
-                "Give commands for Sign PDF, OCR & Edit, Mask Maker, Compress, Merge, Verify, Remove Sign, or Send WhatsApp/Email (WhatsApp & Email settings live in ⚙️ Settings).",
-            ))
-        self.ai_chat_log.config(state=tk.NORMAL)
-        for spk, msg in self._ai_chat_history:
-            tag = "user" if spk == "You" else ("err" if msg.startswith(("❌", "⚠️", "🔒")) else "bot")
-            self.ai_chat_log.insert(tk.END, f"\n{spk}: ", ("bold_" + tag,))
-            self.ai_chat_log.insert(tk.END, f"{msg}\n", (tag,))
-        self.ai_chat_log.see(tk.END)
-        self.ai_chat_log.config(state=tk.DISABLED)
-
-        inp_row = tk.Frame(outer, bg="#FFFFFF")
-        inp_row.pack(fill=tk.X)
-        self.ai_input_var = tk.StringVar()
-        ent_ai = ttk.Entry(inp_row, textvariable=self.ai_input_var, font=get_sys_font(9))
-        ent_ai.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=4)
-        ent_ai.bind("<Return>", lambda _e: self._on_ai_send_command())
-        ent_ai.focus_set()
-        ttk.Button(inp_row, text="▶ Execute", style="Primary3D.TButton", command=self._on_ai_send_command).pack(side=tk.RIGHT, ipady=2)
 
 
     # TAB 7: ℹ️ ABOUT & LICENSE
@@ -19727,6 +19310,9 @@ def main():
         if not gui_app.server_autostart_var.get():
             local_api_server.stop()
 
+        # Auto-start invisible headless WhatsApp Web session if 1-time QR login exists
+        gui_root.after(2000, lambda: threading.Thread(target=DirectDeliveryManager.warmup_whatsapp_background, daemon=True).start())
+
         if gui_app.auto_check_updates_var.get():
             gui_root.after(4000, lambda: SoftwareUpdateManager.check_for_updates(parent=gui_root, silent=True))
 
@@ -19782,6 +19368,7 @@ def main():
                         local_api_server.stop()
                     except Exception:
                         pass
+                    DirectDeliveryManager.shutdown_background_browsers()
                     gui_root.after(0, lambda: (gui_root.destroy(), os._exit(0)))
 
                 def _toggle_server(icon=None, itm=None):
