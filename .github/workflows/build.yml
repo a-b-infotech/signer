@@ -246,7 +246,7 @@ jobs:
           Maintainer: A B INFOTECH <sales@a-b-infotech.in>
           Homepage: https://a-b-infotech.github.io/signer/
           Depends: libc6
-          Recommends: pcscd, libpcsclite1, libccid, opensc, opensc-pkcs11 | opensc, p11-kit, openssl, libnss3-tools, usbutils, libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1
+          Recommends: pcscd, libpcsclite1, libccid, opensc, opensc-pkcs11 | opensc, p11-kit, openssl, libnss3-tools, usbutils, libayatana-appindicator3-1, gir1.2-ayatanaappindicator3-0.1, tesseract-ocr, tesseract-ocr-eng, tesseract-ocr-hin, tesseract-ocr-guj
           Description: A B INFOTECH Signer Offline PDF & USB Token Suite
            Offline digital PDF signing with USB hardware token (PKCS#11), PFX,
            batch signing, mask maker, and local HTTP integration API.

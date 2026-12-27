@@ -60,6 +60,8 @@ import tempfile
 
 import uuid
 
+import shutil
+
 from datetime import datetime, timezone, timedelta
 
 from pathlib import Path
@@ -3101,7 +3103,12 @@ def safe_insert_pdf_text(page, point_or_rect, text, font_family="Helvetica", fon
 
     win_fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 
-    specific_win_font = os.path.join(win_fonts_dir, win_ttf)
+    has_non_latin_ext = any(ord(ch) > 0x024F for ch in str(text or ""))
+    nirmala_font = os.path.join(win_fonts_dir, "Nirmala.ttc")
+    if has_non_latin_ext and os.path.exists(nirmala_font):
+        specific_win_font = nirmala_font
+    else:
+        specific_win_font = os.path.join(win_fonts_dir, win_ttf)
 
     fallback_arial = os.path.join(win_fonts_dir, "arial.ttf")
 
@@ -3131,7 +3138,18 @@ def safe_insert_pdf_text(page, point_or_rect, text, font_family="Helvetica", fon
 
         try:
 
-            if is_box and isinstance(point_or_rect, fitz.Rect):
+            if has_non_latin_ext and hasattr(fitz, "TextWriter") and hasattr(fitz, "Font"):
+                f_obj = fitz.Font(fontfile=specific_win_font)
+                tw = fitz.TextWriter(page.rect)
+                if is_box and isinstance(point_or_rect, fitz.Rect):
+                    tw.fill_textbox(point_or_rect, text, font=f_obj, fontsize=fontsize, align=align)
+                else:
+                    pt = point_or_rect if isinstance(point_or_rect, fitz.Point) else fitz.Point(point_or_rect[0], point_or_rect[1])
+                    tw.append(pt, text, font=f_obj, fontsize=fontsize)
+                tw.write_text(page, color=color, render_mode=render_mode, overlay=True)
+                success = True
+
+            elif is_box and isinstance(point_or_rect, fitz.Rect):
 
                 rc = page.insert_textbox(point_or_rect, text, fontfile=specific_win_font, fontsize=fontsize, color=color, align=align, render_mode=render_mode)
 
@@ -3358,24 +3376,507 @@ def sample_text_color_int(pix, box, bg_rgb):
 
 
 _RAPID_OCR_ENGINE = None
-
+_TESS_EXE_CACHE = None
+_TESS_LANGS_CACHE = None
+_WINRT_OCR_LANGS_CACHE = None
 
 
 def get_rapid_ocr_engine():
-
     global _RAPID_OCR_ENGINE
-
     if _RAPID_OCR_ENGINE is None and RAPID_OCR_AVAILABLE:
-
         try:
-
             _RAPID_OCR_ENGINE = RapidOCR()
-
         except Exception as e:
-
             logger.warning(f"Could not initialize RapidOCR: {e}")
-
     return _RAPID_OCR_ENGINE
+
+
+def _ocr_subprocess_kwargs():
+    kwargs = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+    if CURRENT_OS == "Windows" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kwargs
+
+
+def _find_tesseract_exe():
+    global _TESS_EXE_CACHE
+    if _TESS_EXE_CACHE is not None:
+        return _TESS_EXE_CACHE or None
+    cands = [shutil.which("tesseract")]
+    if CURRENT_OS == "Windows":
+        cands.extend([
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe"),
+        ])
+    else:
+        cands.extend(["/usr/bin/tesseract", "/usr/local/bin/tesseract", "/opt/homebrew/bin/tesseract"])
+    for p in cands:
+        if p and os.path.isfile(p):
+            _TESS_EXE_CACHE = p
+            return p
+    _TESS_EXE_CACHE = ""
+    return None
+
+
+def _get_tesseract_langs():
+    global _TESS_LANGS_CACHE
+    if _TESS_LANGS_CACHE is not None:
+        return list(_TESS_LANGS_CACHE)
+    exe = _find_tesseract_exe()
+    if not exe:
+        _TESS_LANGS_CACHE = []
+        return []
+    try:
+        res = subprocess.run([exe, "--list-langs"], timeout=10, **_ocr_subprocess_kwargs())
+        langs = []
+        for ln in (res.stdout or "").splitlines():
+            code = ln.strip()
+            if not code or code.lower().startswith("list of") or code in ("osd", "snum", "equ"):
+                continue
+            langs.append(code)
+        _TESS_LANGS_CACHE = langs
+        return list(langs)
+    except Exception:
+        _TESS_LANGS_CACHE = []
+        return []
+
+
+def _get_winrt_ocr_langs():
+    global _WINRT_OCR_LANGS_CACHE
+    if _WINRT_OCR_LANGS_CACHE is not None:
+        return list(_WINRT_OCR_LANGS_CACHE)
+    if CURRENT_OS != "Windows":
+        _WINRT_OCR_LANGS_CACHE = []
+        return []
+    try:
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
+            "$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]; "
+            "[Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }"
+        )
+        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd], timeout=12, **_ocr_subprocess_kwargs())
+        langs = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        _WINRT_OCR_LANGS_CACHE = langs
+        return list(langs)
+    except Exception:
+        _WINRT_OCR_LANGS_CACHE = []
+        return []
+
+
+def get_ocr_engine_summary():
+    """Return (any_available, readable_summary) of active OCR engines and installed languages."""
+    parts = []
+    t_langs = _get_tesseract_langs()
+    if t_langs:
+        parts.append(f"Tesseract ({'+'.join(t_langs[:6])}{'...' if len(t_langs) > 6 else ''})")
+    if RAPID_OCR_AVAILABLE:
+        parts.append("RapidOCR")
+    if CURRENT_OS == "Windows":
+        w_langs = _get_winrt_ocr_langs()
+        if w_langs:
+            parts.append(f"WinRT ({', '.join(w_langs[:5])}{'...' if len(w_langs) > 5 else ''})")
+    return (len(parts) > 0, " + ".join(parts) if parts else "None available")
+
+
+def _ocr_map_lang_choice(choice_str):
+    raw = str(choice_str or "").strip()
+    low = raw.lower()
+    if not raw or low.startswith("auto"):
+        return "auto"
+    if "(" in raw and raw.endswith(")"):
+        return raw.rsplit("(", 1)[-1][:-1].strip().lower()
+    return low
+
+
+def _build_ocr_candidates(pil_img, boost_photocopy=True):
+    """Upscale weak scans and produce photocopy-normalized & adaptive B/W image variants."""
+    from PIL import Image as PIL_Image, ImageFilter, ImageOps
+    rgb = pil_img.convert("RGB")
+    orig_w, orig_h = max(1, rgb.width), max(1, rgb.height)
+    max_dim = max(orig_w, orig_h)
+
+    scale = 1.0
+    if max_dim < 1600:
+        scale = min(2.6, 2200.0 / float(max_dim))
+    elif max_dim > 3600:
+        scale = 3600.0 / float(max_dim)
+
+    if abs(scale - 1.0) > 0.03:
+        nw = max(1, int(round(orig_w * scale)))
+        nh = max(1, int(round(orig_h * scale)))
+        resample = getattr(getattr(PIL_Image, "Resampling", PIL_Image), "LANCZOS", 1)
+        scaled = rgb.resize((nw, nh), resample)
+    else:
+        scaled = rgb
+
+    sx_to_orig = orig_w / float(max(1, scaled.width))
+    sy_to_orig = orig_h / float(max(1, scaled.height))
+
+    if not boost_photocopy:
+        return sx_to_orig, sy_to_orig, [("raw", scaled)]
+
+    gray = scaled.convert("L")
+    blur_r = max(15, min(scaled.width, scaled.height) // 32)
+    bg = gray.filter(ImageFilter.BoxBlur(blur_r))
+
+    try:
+        import numpy as np
+        arr = np.asarray(gray, dtype=np.float32)
+        bga = np.maximum(np.asarray(bg, dtype=np.float32), 1.0)
+        norm_arr = np.clip((arr / bga) * 246.0, 0, 255).astype(np.uint8)
+        norm_gray = PIL_Image.fromarray(norm_arr, mode="L")
+        # Adaptive local binary cleanup for very faint/shaded photocopies
+        bw_arr = np.where(arr < (bga * 0.86), 0, 255).astype(np.uint8)
+        bw_img = PIL_Image.fromarray(bw_arr, mode="L").filter(ImageFilter.MedianFilter(3)).convert("RGB")
+    except Exception:
+        from PIL import ImageChops
+        diff = ImageChops.difference(bg, gray)
+        norm_gray = ImageOps.invert(diff)
+        bw_img = ImageOps.autocontrast(gray, cutoff=2).point(lambda v: 0 if v < 150 else 255).convert("RGB")
+
+    norm_sharp = ImageOps.autocontrast(norm_gray, cutoff=1).filter(
+        ImageFilter.UnsharpMask(radius=1.5, percent=175, threshold=2)
+    ).convert("RGB")
+    raw_contrast = ImageOps.autocontrast(scaled, cutoff=1)
+
+    return sx_to_orig, sy_to_orig, [
+        ("norm_gray", norm_sharp),
+        ("adaptive_bw", bw_img),
+        ("raw_contrast", raw_contrast),
+    ]
+
+
+def _rotate_ocr_bbox_back(bbox, angle, rot_w, rot_h):
+    x0, y0, x1, y1 = bbox
+    if angle == 270:
+        # PIL rotate(270, expand=True) == 90 CW: rot_x = orig_h - orig_y, rot_y = orig_x
+        return (y0, rot_w - x1, y1, rot_w - x0)
+    if angle == 90:
+        # PIL rotate(90, expand=True) == 90 CCW: rot_x = orig_y, rot_y = orig_w - orig_x
+        return (rot_h - y1, x0, rot_h - y0, x1)
+    if angle == 180:
+        return (rot_w - x1, rot_h - y1, rot_w - x0, rot_h - y0)
+    return bbox
+
+
+def _ocr_score_results(lines_list):
+    if not lines_list:
+        return 0.0
+    chars = sum(sum(1 for c in ln["text"] if c.isalnum() or ord(c) > 127) for ln in lines_list)
+    avg_conf = sum(float(ln.get("score", 0.8)) for ln in lines_list) / max(len(lines_list), 1)
+    return chars * (0.5 + 0.5 * avg_conf)
+
+
+def _tesseract_ocr_image(pil_img, lang_pref="auto"):
+    exe = _find_tesseract_exe()
+    if not exe:
+        return [], []
+    avail = _get_tesseract_langs()
+    if not avail:
+        return [], []
+
+    if lang_pref and lang_pref != "auto":
+        req = [p.strip() for p in lang_pref.replace(",", "+").split("+") if p.strip() in avail]
+        lang_arg = "+".join(req) if req else "+".join(avail[:6])
+    else:
+        prioritized = [c for c in ("eng", "hin", "guj", "mar", "tam", "tel", "ben", "kan", "mal", "pan", "urd", "ara") if c in avail]
+        rest = [c for c in avail if c not in prioritized]
+        lang_arg = "+".join((prioritized + rest)[:8])
+
+    tmp_png = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            pil_img.save(tf.name)
+            tmp_png = tf.name
+
+        for psm in ("3", "11"):
+            res = subprocess.run(
+                [exe, tmp_png, "stdout", "-l", lang_arg, "--oem", "3", "--psm", psm, "tsv"],
+                timeout=35, **_ocr_subprocess_kwargs()
+            )
+            if res.returncode != 0 or not res.stdout:
+                continue
+            lines_map = {}
+            words_out = []
+            for row in (res.stdout or "").splitlines()[1:]:
+                cols = row.split("\t")
+                if len(cols) < 12:
+                    continue
+                txt = cols[11].strip()
+                if not txt:
+                    continue
+                try:
+                    conf = float(cols[10])
+                    x, y, bw, bh = float(cols[6]), float(cols[7]), float(cols[8]), float(cols[9])
+                except Exception:
+                    continue
+                if conf >= 0 and conf < 15 and not any(c.isalnum() or ord(c) > 127 for c in txt):
+                    continue
+                bbox = (x, y, x + bw, y + bh)
+                words_out.append((txt, bbox))
+                key = (cols[1], cols[2], cols[3], cols[4])
+                entry = lines_map.setdefault(key, {"tokens": [], "x0": x, "y0": y, "x1": x + bw, "y1": y + bh, "confs": []})
+                entry["tokens"].append(txt)
+                entry["x0"] = min(entry["x0"], x)
+                entry["y0"] = min(entry["y0"], y)
+                entry["x1"] = max(entry["x1"], x + bw)
+                entry["y1"] = max(entry["y1"], y + bh)
+                if conf >= 0:
+                    entry["confs"].append(conf / 100.0)
+            lines_out = []
+            for entry in lines_map.values():
+                ltxt = " ".join(entry["tokens"]).strip()
+                if not ltxt:
+                    continue
+                avg_c = (sum(entry["confs"]) / len(entry["confs"])) if entry["confs"] else 0.75
+                lines_out.append({"text": ltxt, "bbox": (entry["x0"], entry["y0"], entry["x1"], entry["y1"]), "score": avg_c})
+            if len(words_out) >= 2 or psm == "11":
+                return lines_out, words_out
+        return [], []
+    except Exception as e:
+        logger.debug(f"Tesseract CLI OCR note: {e}")
+        return [], []
+    finally:
+        if tmp_png and os.path.exists(tmp_png):
+            try:
+                os.unlink(tmp_png)
+            except Exception:
+                pass
+
+
+def _winrt_ocr_image(pil_img, lang_pref="auto"):
+    if CURRENT_OS != "Windows":
+        return [], []
+    tmp_png = None
+    ps_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            pil_img.convert("RGB").save(tf.name)
+            tmp_png = tf.name
+
+        ps_code = r'''
+param([string]$ImgPath, [string]$LangPref = "auto")
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, $type) { $m = $asTaskGeneric.MakeGenericMethod($type); $t = $m.Invoke($null, @($op)); $t.Wait(); return $t.Result }
+
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$rawBmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$bmp = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($rawBmp, [Windows.Graphics.Imaging.BitmapPixelFormat]::Gray8)
+
+$avail = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+$engines = @()
+if ($LangPref -ne "auto" -and $LangPref -ne "") {
+  $match = $avail | Where-Object { $_.LanguageTag -like "$LangPref*" -or $_.DisplayName -like "*$LangPref*" } | Select-Object -First 1
+  if ($match) { $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($match); if ($e) { $engines += $e } }
+}
+if ($engines.Count -eq 0) {
+  $prof = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($prof) { $engines += $prof }
+  $seenPrefix = @{}
+  foreach($e in $engines) { $seenPrefix[$e.RecognizerLanguage.LanguageTag.Split('-')[0].ToLower()] = $true }
+  foreach($lang in $avail) {
+    $pfx = $lang.LanguageTag.Split('-')[0].ToLower()
+    if (-not $seenPrefix.ContainsKey($pfx)) {
+      $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+      if ($e) { $engines += $e; $seenPrefix[$pfx] = $true }
+    }
+  }
+}
+
+$allLines = @()
+$bestScore = -1
+foreach($eng in $engines) {
+  $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+  if (-not $res -or -not $res.Lines) { continue }
+  $langLines = @()
+  $charCnt = 0
+  foreach($ln in $res.Lines) {
+    $words = @()
+    foreach($w in $ln.Words) {
+      $words += @{ t=$w.Text; x=$w.BoundingRect.X; y=$w.BoundingRect.Y; w=$w.BoundingRect.Width; h=$w.BoundingRect.Height }
+      $charCnt += $w.Text.Trim().Length
+    }
+    if ($ln.Text -and $words.Count -gt 0) { $langLines += @{ text=$ln.Text; words=$words } }
+  }
+  if ($charCnt -gt $bestScore) { $bestScore = $charCnt; $allLines = $langLines }
+}
+$stream.Dispose(); $rawBmp.Dispose(); $bmp.Dispose()
+ConvertTo-Json -InputObject $allLines -Depth 5 -Compress
+'''
+        with tempfile.NamedTemporaryFile(suffix=".ps1", delete=False, mode="w", encoding="utf-8") as pf:
+            pf.write(ps_code)
+            ps_path = pf.name
+
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path, "-ImgPath", tmp_png, "-LangPref", str(lang_pref or "auto")],
+            timeout=35, **_ocr_subprocess_kwargs()
+        )
+        raw_out = (res.stdout or "").strip()
+        if not raw_out:
+            return [], []
+        parsed = json.loads(raw_out)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        lines_out, words_out = [], []
+        for ln in (parsed or []):
+            wlist = ln.get("words") or []
+            if not wlist:
+                continue
+            xs0, ys0, xs1, ys1 = [], [], [], []
+            for w in wlist:
+                wt = str(w.get("t", "")).strip()
+                if not wt:
+                    continue
+                wx, wy, ww, wh = float(w.get("x", 0)), float(w.get("y", 0)), float(w.get("w", 0)), float(w.get("h", 0))
+                words_out.append((wt, (wx, wy, wx + ww, wy + wh)))
+                xs0.append(wx); ys0.append(wy); xs1.append(wx + ww); ys1.append(wy + wh)
+            if xs0:
+                lines_out.append({
+                    "text": str(ln.get("text", "")).strip(),
+                    "bbox": (min(xs0), min(ys0), max(xs1), max(ys1)),
+                    "score": 0.90,
+                })
+        return lines_out, words_out
+    except Exception as e:
+        logger.debug(f"WinRT OCR note: {e}")
+        return [], []
+    finally:
+        for fp in (tmp_png, ps_path):
+            if fp and os.path.exists(fp):
+                try:
+                    os.unlink(fp)
+                except Exception:
+                    pass
+
+
+def _rapidocr_image(pil_img):
+    ocr = get_rapid_ocr_engine()
+    if not ocr:
+        return [], []
+    try:
+        import numpy as np
+        res, _ = ocr(np.array(pil_img.convert("RGB")))
+        if not res:
+            return [], []
+        lines_out, words_out = [], []
+        for item in res:
+            box = item[0]
+            txt = str(item[1]).strip()
+            score = float(item[2]) if len(item) > 2 else 1.0
+            if not txt or score < 0.25:
+                continue
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+            lines_out.append({"text": txt, "bbox": (x0, y0, x1, y1), "score": score})
+            tokens = txt.split()
+            if len(tokens) <= 1:
+                words_out.append((txt, (x0, y0, x1, y1)))
+            else:
+                total_ch = max(1, sum(len(t) for t in tokens))
+                cur_x = x0
+                bw = max(1.0, x1 - x0)
+                for tok in tokens:
+                    tw = bw * (len(tok) / total_ch)
+                    words_out.append((tok, (cur_x, y0, min(x1, cur_x + tw), y1)))
+                    cur_x += tw
+        return lines_out, words_out
+    except Exception as e:
+        logger.debug(f"RapidOCR note: {e}")
+        return [], []
+
+
+def _run_engines_on_candidate(cand_img, lang_pref="auto"):
+    best_lines, best_words, best_eng = [], [], "none"
+    best_score = 0.0
+
+    # 1. Tesseract CLI (best multi-language support when installed with eng/hin/guj/etc.)
+    t_lines, t_words = _tesseract_ocr_image(cand_img, lang_pref=lang_pref)
+    t_score = _ocr_score_results(t_lines)
+    if t_score > best_score:
+        best_lines, best_words, best_eng, best_score = t_lines, t_words, "Tesseract", t_score
+
+    # 2. OS-Native Built-in Engine (WinRT on Windows)
+    w_lines, w_words = _winrt_ocr_image(cand_img, lang_pref=lang_pref)
+    w_score = _ocr_score_results(w_lines)
+    if w_score > best_score:
+        best_lines, best_words, best_eng, best_score = w_lines, w_words, "WinRT", w_score
+
+    # 3. RapidOCR if installed locally
+    is_non_latin_explicit = lang_pref not in ("auto", "eng", "")
+    if RAPID_OCR_AVAILABLE and (not is_non_latin_explicit or best_score < 5):
+        r_lines, r_words = _rapidocr_image(cand_img)
+        r_score = _ocr_score_results(r_lines)
+        if r_score > best_score:
+            best_lines, best_words, best_eng, best_score = r_lines, r_words, "RapidOCR", r_score
+
+    return best_lines, best_words, best_eng, best_score
+
+
+def run_universal_ocr(pil_img, lang_pref="auto", boost_photocopy=True, auto_rotate=True):
+    """Run photocopy-enhanced multi-engine, multi-language OCR with orientation recovery."""
+    lang_code = _ocr_map_lang_choice(lang_pref)
+    sx, sy, candidates = _build_ocr_candidates(pil_img, boost_photocopy=boost_photocopy)
+
+    best_lines, best_words, best_eng, best_var, best_angle, best_score = [], [], "none", "none", 0, 0.0
+    for idx, (vname, vimg) in enumerate(candidates):
+        lns, wrds, eng, sc = _run_engines_on_candidate(vimg, lang_pref=lang_code)
+        if sc > best_score:
+            best_lines, best_words, best_eng, best_var, best_score = lns, wrds, eng, vname, sc
+        # Stop early after first normalized pass if plenty of clean words were captured
+        if idx == 0 and len(wrds) >= 8 and best_score >= 30:
+            break
+
+    strong_cnt = sum(1 for wt, _ in best_words if sum(1 for c in wt if c.isalnum() or ord(c) > 127) >= 3)
+    if auto_rotate and (len(best_words) < 3 or strong_cnt < 3) and candidates:
+        base_vname, base_img = candidates[0]
+        for ang in (270, 90, 180):
+            r_img = base_img.rotate(ang, expand=True)
+            lns, wrds, eng, sc = _run_engines_on_candidate(r_img, lang_pref=lang_code)
+            r_strong = sum(1 for wt, _ in wrds if sum(1 for c in wt if c.isalnum() or ord(c) > 127) >= 3)
+            if sc > best_score * 1.15 and r_strong >= max(2, strong_cnt + 1):
+                rw, rh = r_img.width, r_img.height
+                best_lines = [
+                    {"text": ln["text"], "bbox": _rotate_ocr_bbox_back(ln["bbox"], ang, rw, rh), "score": ln.get("score", 0.8)}
+                    for ln in lns
+                ]
+                best_words = [(wt, _rotate_ocr_bbox_back(wb, ang, rw, rh)) for wt, wb in wrds]
+                best_eng, best_var, best_angle, best_score = eng, base_vname, ang, sc
+                break
+
+    scaled_lines = [
+        {
+            "text": ln["text"],
+            "bbox": (ln["bbox"][0] * sx, ln["bbox"][1] * sy, ln["bbox"][2] * sx, ln["bbox"][3] * sy),
+            "score": ln.get("score", 0.8),
+        }
+        for ln in best_lines
+    ]
+    scaled_words = [
+        (wt, (wb[0] * sx, wb[1] * sy, wb[2] * sx, wb[3] * sy))
+        for wt, wb in best_words
+    ]
+    return scaled_lines, scaled_words, {"engine": best_eng, "variant": best_var, "angle": best_angle, "lang": lang_code}
+
+
+def _render_pdf_page_for_ocr(page, target_dpi=300):
+    from PIL import Image as PIL_Image
+    w_pt = max(1.0, float(page.rect.width))
+    h_pt = max(1.0, float(page.rect.height))
+    max_pt = max(w_pt, h_pt)
+    eff_dpi = min(target_dpi, max(150, int(3600.0 * 72.0 / max_pt)))
+    pix = page.get_pixmap(dpi=eff_dpi, alpha=False)
+    return PIL_Image.frombytes("RGB", (pix.width, pix.height), pix.samples), pix
 
 
 
@@ -6850,11 +7351,15 @@ class PdfVirtualEditor(tk.Frame):
 
 
 
-        # Search properties
+        # Search & OCR properties
 
         self.ocr_search_var = tk.StringVar(value="")
 
         self.search_all_pages_var = tk.BooleanVar(value=False)
+
+        self.ocr_lang_var = tk.StringVar(value="Auto (All Languages)")
+
+        self.ocr_boost_var = tk.BooleanVar(value=True)
 
         self.search_matches = []
 
@@ -7338,6 +7843,20 @@ class PdfVirtualEditor(tk.Frame):
 
             ttk.Button(self.submenu_frame, text="📂 Choose Image from PC...", style="Primary3D.TButton", command=self.prompt_insert_image).pack(side=tk.LEFT, padx=4)
 
+        elif t == "ocr":
+
+            ttk.Button(self.submenu_frame, text="🔍 Run OCR This Page", style="Primary3D.TButton", command=lambda: self.scan_and_detect_text(force_ocr=True)).pack(side=tk.LEFT, padx=3)
+
+            ttk.Button(self.submenu_frame, text="📑 Make Full PDF Searchable", style="Tool3D.TButton", command=self.make_document_searchable).pack(side=tk.LEFT, padx=3)
+
+            tk.Label(self.submenu_frame, text="Lang:", font=get_sys_font(8), bg="#F8FAFC").pack(side=tk.LEFT, padx=(6, 2))
+
+            ocr_langs = ["Auto (All Languages)", "English (eng)", "Hindi (hin)", "Gujarati (guj)", "Marathi (mar)", "Tamil (tam)", "Telugu (tel)", "Bengali (ben)", "Arabic (ara)"]
+
+            ttk.Combobox(self.submenu_frame, textvariable=self.ocr_lang_var, values=ocr_langs, width=19, state="readonly", font=get_sys_font(8)).pack(side=tk.LEFT, padx=2)
+
+            tk.Checkbutton(self.submenu_frame, text="Photocopy Boost", variable=self.ocr_boost_var, font=get_sys_font(8, "bold"), fg="#047857", bg="#F8FAFC").pack(side=tk.LEFT, padx=4)
+
 
 
         # Status text on the right
@@ -7714,7 +8233,7 @@ class PdfVirtualEditor(tk.Frame):
 
         # Switch notebook tab
 
-        if tool_name == "true_edit":
+        if tool_name in ("true_edit", "ocr"):
 
             self.side_nb.select(1)
 
@@ -7729,6 +8248,10 @@ class PdfVirtualEditor(tk.Frame):
 
 
         self._build_context_submenu()
+
+        if tool_name == "ocr" and self.doc:
+
+            self.scan_and_detect_text(force_ocr=True)
 
         self.render_page()
 
@@ -9358,7 +9881,7 @@ class PdfVirtualEditor(tk.Frame):
 
     # =====================================================================
 
-    def scan_and_detect_text(self):
+    def scan_and_detect_text(self, force_ocr=False):
 
         if not self.doc or len(self.doc) == 0:
 
@@ -9388,31 +9911,57 @@ class PdfVirtualEditor(tk.Frame):
 
 
 
-        text_dict = page.get_text("dict")
-
         raw_spans = []
 
-        for b in text_dict.get("blocks", []):
+        if not force_ocr:
 
-            if b.get("type") == 0:
+            text_dict = page.get_text("dict")
 
-                for l in b.get("lines", []):
+            for b in text_dict.get("blocks", []):
 
-                    for s in l.get("spans", []):
+                if b.get("type") == 0:
 
-                        txt = s.get("text", "").strip()
+                    for l in b.get("lines", []):
 
-                        if txt:
+                        for s in l.get("spans", []):
 
-                            s["bg_rgb"] = get_bbox_bg_color(cached_pix if cached_pix else page, s.get("bbox", (0, 0, 0, 0)), page_rect)
+                            txt = s.get("text", "").strip()
 
-                            raw_spans.append(s)
+                            if txt:
+
+                                s["bg_rgb"] = get_bbox_bg_color(cached_pix if cached_pix else page, s.get("bbox", (0, 0, 0, 0)), page_rect)
+
+                                raw_spans.append(s)
 
 
 
-        if not raw_spans:
+        total_chars = sum(len(s.get("text", "").strip()) for s in raw_spans)
 
-            raw_spans = self._extract_ocr_page_text(page)
+        has_raster_images = False
+
+        try:
+
+            has_raster_images = len(page.get_images(full=True)) > 0
+
+        except Exception:
+
+            pass
+
+
+
+        if force_ocr or not raw_spans or (total_chars < 20 and has_raster_images):
+
+            if hasattr(self, "lbl_ribbon_status"):
+
+                self.lbl_ribbon_status.config(text="⏳ Running Photocopy OCR...", fg="#D97706")
+
+                self.update_idletasks()
+
+            ocr_spans = self._extract_ocr_page_text(page)
+
+            if ocr_spans or force_ocr or not raw_spans:
+
+                raw_spans = ocr_spans
 
 
 
@@ -9424,7 +9973,7 @@ class PdfVirtualEditor(tk.Frame):
 
 
 
-        if self.active_tool == "true_edit":
+        if self.active_tool in ("true_edit", "ocr"):
 
             self._draw_span_overlays()
 
@@ -9816,93 +10365,91 @@ class PdfVirtualEditor(tk.Frame):
 
         res = []
 
-        ocr = get_rapid_ocr_engine()
-
-        if not ocr:
-
-            try:
-
-                for b in page.get_text("blocks"):
-
-                    t = b[4].strip()
-
-                    if t:
-
-                        res.append({"text": t, "bbox": b[:4], "origin": (b[0], b[3] - 2), "font": "Helvetica", "size": 10.0, "color": 0, "bg_rgb": get_bbox_bg_color(page, b[:4])})
-
-            except Exception:
-
-                pass
-
-            return res
-
-
-
         try:
 
-            import numpy as np
+            pil_img, pix = _render_pdf_page_for_ocr(page, target_dpi=300)
 
-            pix = page.get_pixmap(dpi=150)
+            lang_pref = self.ocr_lang_var.get() if hasattr(self, "ocr_lang_var") else "auto"
 
-            np_img = np.frombuffer(pix.samples, dtype=np.uint8).reshape((pix.height, pix.width, 3))
+            boost = self.ocr_boost_var.get() if hasattr(self, "ocr_boost_var") else True
 
-            ocr_results, _ = ocr(np_img)
-
-            if not ocr_results:
-
-                return res
+            lines_out, _words, meta = run_universal_ocr(pil_img, lang_pref=lang_pref, boost_photocopy=boost)
 
 
 
-            sx = page.rect.width / pix.width
+            sx = page.rect.width / float(max(1, pix.width))
 
-            sy = page.rect.height / pix.height
+            sy = page.rect.height / float(max(1, pix.height))
 
 
 
-            for item in ocr_results:
+            for ln in lines_out:
 
-                box = item[0]
-
-                text = str(item[1]).strip()
+                text = str(ln.get("text", "")).strip()
 
                 if not text:
 
                     continue
 
-                score = float(item[2]) if len(item) > 2 else 1.0
+                bx0, by0, bx1, by1 = ln["bbox"]
 
-                if score < 0.25:
-
-                    continue
-
-
-
-                x0 = min(p[0] for p in box) * sx
-
-                y0 = min(p[1] for p in box) * sy
-
-                x1 = max(p[0] for p in box) * sx
-
-                y1 = max(p[1] for p in box) * sy
+                x0, y0, x1, y1 = bx0 * sx, by0 * sy, bx1 * sx, by1 * sy
 
                 f_size = max(7.0, round(max(y1 - y0, 6.0) * 0.72))
 
                 origin = (x0, y1 - 2)
 
-
+                px_poly = [[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]]
 
                 bg_rgb = get_bbox_bg_color(pix, (x0, y0, x1, y1), page.rect)
 
-                txt_col = sample_text_color_int(pix, box, bg_rgb)
+                txt_col = sample_text_color_int(pix, px_poly, bg_rgb)
+
+                res.append({
+
+                    "text": text,
+
+                    "bbox": (x0, y0, x1, y1),
+
+                    "origin": origin,
+
+                    "font": "Helvetica",
+
+                    "size": float(f_size),
+
+                    "color": txt_col,
+
+                    "bg_rgb": bg_rgb,
+
+                    "is_ocr": True,
+
+                })
 
 
 
-                res.append({"text": text, "bbox": (x0, y0, x1, y1), "origin": origin, "font": "Helvetica", "size": float(f_size), "color": txt_col, "bg_rgb": bg_rgb, "is_ocr": True})
+            if hasattr(self, "lbl_ribbon_status"):
+
+                eng_name = meta.get("engine", "none")
+
+                if res:
+
+                    self.lbl_ribbon_status.config(text=f"✓ OCR ({eng_name}): {len(res)} block(s)", fg="#047857")
+
+                else:
+
+                    ok_any, eng_sum = get_ocr_engine_summary()
+
+                    if not ok_any:
+
+                        self.lbl_ribbon_status.config(text="OCR unavailable (install Tesseract or Windows Language Pack)", fg="#DC2626")
+
+                    else:
+
+                        self.lbl_ribbon_status.config(text=f"No text found ({eng_sum})", fg="#EA580C")
 
         except Exception as e:
 
-            logger.error(f"RapidOCR extraction error: {e}")
+            logger.error(f"OCR extraction error: {e}")
 
         return res
 
@@ -9916,11 +10463,11 @@ class PdfVirtualEditor(tk.Frame):
 
             return
 
-        ocr = get_rapid_ocr_engine()
+        ok_any, eng_sum = get_ocr_engine_summary()
 
-        if not ocr:
+        if not ok_any:
 
-            messagebox.showerror("OCR Error", "RapidOCR engine is not available.")
+            messagebox.showerror("OCR Error", "No OCR engine found on this computer.\nPlease install Tesseract-OCR or enable a Windows Language Pack.")
 
             return
 
@@ -9936,7 +10483,11 @@ class PdfVirtualEditor(tk.Frame):
 
         self._save_undo_state()
 
-        self.lbl_ribbon_status.config(text="⏳ Creating Searchable PDF... Please wait.", fg="#D97706")
+        lang_pref = self.ocr_lang_var.get() if hasattr(self, "ocr_lang_var") else "auto"
+
+        boost = self.ocr_boost_var.get() if hasattr(self, "ocr_boost_var") else True
+
+        self.lbl_ribbon_status.config(text=f"⏳ Creating Searchable PDF ({eng_sum})...", fg="#D97706")
 
         self.update_idletasks()
 
@@ -9946,41 +10497,41 @@ class PdfVirtualEditor(tk.Frame):
 
             try:
 
-                import numpy as np
-
                 added = 0
 
                 for page in self.doc:
 
-                    if len(page.get_text().strip()) > 800:
+                    existing_txt = (page.get_text() or "").strip()
+
+                    if len(existing_txt) > 30 and not (len(existing_txt) < 80 and len(page.get_images(full=True)) > 0):
 
                         continue
 
-                    pix = page.get_pixmap(dpi=150)
+                    pil_img, pix = _render_pdf_page_for_ocr(page, target_dpi=300)
 
-                    np_img = np.frombuffer(pix.samples, dtype=np.uint8).reshape((pix.height, pix.width, 3))
+                    lines_out, _words, _meta = run_universal_ocr(pil_img, lang_pref=lang_pref, boost_photocopy=boost)
 
-                    ocr_res, _ = ocr(np_img)
-
-                    if not ocr_res:
+                    if not lines_out:
 
                         continue
 
-                    sx, sy = page.rect.width / pix.width, page.rect.height / pix.height
+                    sx, sy = page.rect.width / float(max(1, pix.width)), page.rect.height / float(max(1, pix.height))
 
-                    for item in ocr_res:
+                    for ln in lines_out:
 
-                        box, txt = item[0], str(item[1]).strip()
+                        txt = str(ln.get("text", "")).strip()
 
-                        if not txt or (len(item) > 2 and float(item[2]) < 0.25):
+                        if not txt:
 
                             continue
 
-                        x0 = min(p[0] for p in box) * sx
+                        bx0, by0, bx1, by1 = ln["bbox"]
 
-                        y1 = max(p[1] for p in box) * sy
+                        x0, y0, x1, y1 = bx0 * sx, by0 * sy, bx1 * sx, by1 * sy
 
-                        safe_insert_pdf_text(page, fitz.Point(x0, y1 - 2), txt, fontsize=10.0, font_family="Helvetica", render_mode=3)
+                        f_sz = max(6.0, round(max(y1 - y0, 6.0) * 0.72))
+
+                        safe_insert_pdf_text(page, fitz.Point(x0, max(6.0, y1 - 2)), txt, fontsize=f_sz, font_family="Helvetica", render_mode=3)
 
                         added += 1
 
@@ -9988,7 +10539,9 @@ class PdfVirtualEditor(tk.Frame):
 
                 self.doc.save(out_p, garbage=3, deflate=True)
 
-                self.after(0, lambda: messagebox.showinfo("Complete", f"Searchable PDF saved to:\n{out_p}\n\nEmbedded {added} searchable text items."))
+                self.after(0, lambda: self.lbl_ribbon_status.config(text=f"✓ Saved Searchable PDF ({added} OCR lines)", fg="#047857"))
+
+                self.after(0, lambda: messagebox.showinfo("Complete", f"Searchable PDF saved to:\n{out_p}\n\nEngine: {eng_sum}\nEmbedded {added} searchable text line(s)."))
 
             except Exception as e:
 
@@ -10078,11 +10631,25 @@ class PdfVirtualEditor(tk.Frame):
 
                 p = self.doc[p_idx]
 
-                for b in p.get_text("blocks"):
+                blocks = p.get_text("blocks")
 
-                    if query in b[4].strip().lower():
+                txt_len = sum(len(b[4].strip()) for b in blocks if len(b) > 4)
 
-                        all_m.append((p_idx, b[:4], b[4].strip()))
+                if txt_len >= 20:
+
+                    for b in blocks:
+
+                        if query in b[4].strip().lower():
+
+                            all_m.append((p_idx, b[:4], b[4].strip()))
+
+                else:
+
+                    for sp in self._extract_ocr_page_text(p):
+
+                        if query in sp.get("text", "").lower():
+
+                            all_m.append((p_idx, sp.get("bbox", (0, 0, 0, 0)), sp.get("text", "")))
 
             self.search_matches = all_m
 
@@ -12815,14 +13382,14 @@ class MaskMakerFrame(tk.Frame):
             elif self.input_ext in self.PDF_EXTS:
                 self._fitz_doc = fitz.open(path)
                 for pg in self._fitz_doc:
-                    pix = pg.get_pixmap(dpi=180, alpha=True)
+                    pix = pg.get_pixmap(dpi=220, alpha=True)
                     im = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
                     self.pages_pil.append(im)
             elif self.input_ext in ('.docx', '.doc'):
                 pdf_bytes = convert_docx_to_pdf_bytes(path)
                 self._fitz_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
                 for pg in self._fitz_doc:
-                    pix = pg.get_pixmap(dpi=180, alpha=True)
+                    pix = pg.get_pixmap(dpi=220, alpha=True)
                     im = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
                     self.pages_pil.append(im)
             elif self.input_ext in ('.txt', '.rtf'):
@@ -13200,35 +13767,13 @@ class MaskMakerFrame(tk.Frame):
         self._render_preview()
 
     def _ocr_words_for_image(self, pil_img):
-        """Returns list of (text, (x0, y0, x1, y1)) pixel bboxes using RapidOCR or Tesseract if available."""
-        boxes = []
-        if RAPID_OCR_AVAILABLE:
-            try:
-                import numpy as np
-                ocr = RapidOCR()
-                res, _ = ocr(np.array(pil_img.convert("RGB")))
-                if res:
-                    for item in res:
-                        pts, txt, _conf = item
-                        xs = [p[0] for p in pts]
-                        ys = [p[1] for p in pts]
-                        boxes.append((str(txt), (min(xs), min(ys), max(xs), max(ys))))
-                return boxes
-            except Exception as e:
-                logger.debug(f"MaskMaker RapidOCR note: {e}")
-        if PYTESSERACT_AVAILABLE:
-            try:
-                data = pytesseract.image_to_data(pil_img.convert("RGB"), output_type=pytesseract.Output.DICT)
-                n = len(data.get("text", []))
-                for i in range(n):
-                    t = str(data["text"][i]).strip()
-                    if t:
-                        x, y, bw, bh = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
-                        boxes.append((t, (x, y, x + bw, y + bh)))
-                return boxes
-            except Exception as e:
-                logger.debug(f"MaskMaker Tesseract note: {e}")
-        return boxes
+        """Returns list of (text, (x0, y0, x1, y1)) pixel bboxes via photocopy-boosted multi-engine OCR."""
+        lines_out, words_out, _meta = run_universal_ocr(pil_img, lang_pref="auto", boost_photocopy=True)
+        # Append full line entries alongside individual words so multi-word phrases & spaced IDs match too
+        combined = list(words_out)
+        for ln in lines_out:
+            combined.append((ln["text"], ln["bbox"]))
+        return combined
 
     def _add_norm_rect(self, page_idx, nx0, ny0, nx1, ny1):
         self.masks_by_page.setdefault(page_idx, []).append({
@@ -13248,6 +13793,7 @@ class MaskMakerFrame(tk.Frame):
         self._snapshot_undo()
         hits = 0
         for p_idx, im in enumerate(self.pages_pil):
+            page_hits = 0
             if self._fitz_doc is not None and p_idx < len(self._fitz_doc):
                 pg = self._fitz_doc[p_idx]
                 pw, ph = max(1.0, pg.rect.width), max(1.0, pg.rect.height)
@@ -13255,11 +13801,21 @@ class MaskMakerFrame(tk.Frame):
                 for r in rects:
                     self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, r.x1 / pw, r.y1 / ph)
                     hits += 1
-            else:
-                for txt, (x0, y0, x1, y1) in self._ocr_words_for_image(im):
+                    page_hits += 1
+            if page_hits == 0:
+                lines_out, words_out, _meta = run_universal_ocr(im, lang_pref="auto", boost_photocopy=True)
+                matched_words = False
+                for txt, (x0, y0, x1, y1) in words_out:
                     if kw.lower() in txt.lower():
                         self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, x1 / im.width, y1 / im.height)
                         hits += 1
+                        matched_words = True
+                if not matched_words:
+                    for ln in lines_out:
+                        if kw.lower() in ln["text"].lower():
+                            x0, y0, x1, y1 = ln["bbox"]
+                            self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, x1 / im.width, y1 / im.height)
+                            hits += 1
         self._render_preview()
         if hits:
             messagebox.showinfo("Auto-Mask Complete", f"Added {hits} mask box(es) matching '{kw}'.")
@@ -13278,6 +13834,7 @@ class MaskMakerFrame(tk.Frame):
         phone_re = re.compile(r'\b(?:\+91[\s-]?)?[6-9]\d{9}\b')
 
         for p_idx, im in enumerate(self.pages_pil):
+            page_hits = 0
             if self._fitz_doc is not None and p_idx < len(self._fitz_doc):
                 pg = self._fitz_doc[p_idx]
                 pw, ph = max(1.0, pg.rect.width), max(1.0, pg.rect.height)
@@ -13290,19 +13847,29 @@ class MaskMakerFrame(tk.Frame):
                             mask_x1 = r.x0 + (r.x1 - r.x0) * 0.68
                             self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, mask_x1 / pw, r.y1 / ph)
                             hits += 1
+                            page_hits += 1
                 else:
                     for pat in (pan_re, phone_re):
                         for m in pat.finditer(page_txt):
                             for r in pg.search_for(m.group(0)):
                                 self._add_norm_rect(p_idx, r.x0 / pw, r.y0 / ph, r.x1 / pw, r.y1 / ph)
                                 hits += 1
-            else:
-                for txt, (x0, y0, x1, y1) in self._ocr_words_for_image(im):
+                                page_hits += 1
+            if page_hits == 0:
+                lines_out, words_out, _meta = run_universal_ocr(im, lang_pref="auto", boost_photocopy=True)
+                ocr_items = list(words_out) + [(ln["text"], ln["bbox"]) for ln in lines_out]
+                seen_boxes = set()
+                for txt, (x0, y0, x1, y1) in ocr_items:
+                    bkey = (round(x0), round(y0), round(x1), round(y1))
+                    if bkey in seen_boxes:
+                        continue
                     if kind == "aadhaar" and aadhaar_re.search(txt):
+                        seen_boxes.add(bkey)
                         mask_x1 = x0 + (x1 - x0) * 0.68
                         self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, mask_x1 / im.width, y1 / im.height)
                         hits += 1
                     elif kind != "aadhaar" and (pan_re.search(txt) or phone_re.search(txt)):
+                        seen_boxes.add(bkey)
                         self._add_norm_rect(p_idx, x0 / im.width, y0 / im.height, x1 / im.width, y1 / im.height)
                         hits += 1
         self._render_preview()
