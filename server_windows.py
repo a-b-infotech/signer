@@ -2375,15 +2375,16 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
 
     - If keep_visual=True, bakes the visual stamp at 300 DPI into the page content.
 
-    - If keep_visual=False, wipes the signature widget AND completely erases the visual
+    - If keep_visual=False, deletes the signature widget (along with its embedded /AP /N
 
-      card, borders, watermarks, and text from the page content using precise redactions.
+      card visual) cleanly WITHOUT redacting/erasing underlying document content behind it.
 
     - Deletes all signature widgets and removes broken catalog SigFlags/AcroForm.
 
     """
 
     total_cleaned = 0
+    has_other_widgets = False
 
     try:
 
@@ -2393,7 +2394,7 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
 
             try:
 
-                for w in page.widgets():
+                for w in list(page.widgets()):
 
                     ft = getattr(w, 'field_type', None)
 
@@ -2402,6 +2403,8 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
                     if ft == fitz.PDF_WIDGET_TYPE_SIGNATURE or fts == 'signature':
 
                         sig_widgets.append(w)
+                    else:
+                        has_other_widgets = True
 
             except Exception:
 
@@ -2431,26 +2434,6 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
 
                         logger.debug(f"Error baking stamp: {e}")
 
-                else:
-
-                    try:
-
-                        # Erase visual card, text, checkmarks, shadows & borders completely
-
-                        if not rect.is_empty and not rect.is_infinite and rect.width > 2 and rect.height > 2:
-
-                            r_clean = fitz.Rect(rect.x0 - 2, rect.y0 - 2, rect.x1 + 6, rect.y1 + 7)
-
-                            page.add_redact_annot(r_clean, fill=(1, 1, 1))
-
-                            page.apply_redactions()
-
-                    except Exception as red_e:
-
-                        logger.debug(f"Error redacting visual stamp: {red_e}")
-
-
-
                 try:
 
                     page.delete_widget(w)
@@ -2458,6 +2441,26 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
                 except Exception:
 
                     pass
+
+            try:
+                for annot in list(page.annots() or []):
+                    try:
+                        if annot.type[0] == fitz.PDF_ANNOT_WIDGET:
+                            xref = annot.xref
+                            ft_val = doc.xref_get_key(xref, "FT")
+                            p_val = doc.xref_get_key(xref, "Parent")
+                            is_sig = bool(ft_val and "/Sig" in str(ft_val[1]))
+                            if not is_sig and p_val and p_val[0] == "xref":
+                                p_xref = int(str(p_val[1]).split()[0])
+                                p_ft = doc.xref_get_key(p_xref, "FT")
+                                is_sig = bool(p_ft and "/Sig" in str(p_ft[1]))
+                            if is_sig:
+                                page.delete_annot(annot)
+                                total_cleaned += 1
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
 
 
@@ -2467,7 +2470,8 @@ def clean_pdf_signatures_completely(doc, keep_visual=False):
 
             doc.xref_set_key(root_xref, "SigFlags", "null")
 
-            doc.xref_set_key(root_xref, "AcroForm", "null")
+            if not has_other_widgets:
+                doc.xref_set_key(root_xref, "AcroForm", "null")
 
         except Exception:
 
@@ -3519,25 +3523,19 @@ def build_signature_stamp_lines(cert, reason="", location="", contact="", appear
 
     # 2. Organization Name
 
-    if appearance_opts.get('show_org', True) and org_name:
+    if appearance_opts.get('show_org', True):
 
-        body_lines.append((f"Organization: {org_name}", False, (0.20, 0.25, 0.33)))
+        org_display = org_name or unit_name
 
+        if org_display:
 
-
-    # 3. Organizational Unit or Reason
-
-    if unit_name:
-
-        body_lines.append((f"Unit: {unit_name}", False, (0.20, 0.25, 0.33)))
-
-    elif appearance_opts.get('show_reason', True) and reason:
-
-        body_lines.append((f"Reason: {reason}", False, (0.20, 0.25, 0.33)))
+            body_lines.append((f"Organization: {org_display}", False, (0.20, 0.25, 0.33)))
 
 
 
-    if unit_name and appearance_opts.get('show_reason', True) and reason:
+    # 3. Signing Reason
+
+    if appearance_opts.get('show_reason', True) and reason:
 
         body_lines.append((f"Reason: {reason}", False, (0.20, 0.25, 0.33)))
 
@@ -3693,7 +3691,7 @@ def _layout_signature_card(aw, ah, header_title, body_lines, measure_fn, eff_log
     wm_text = 'DIGITALLY SIGNED'
     wm_f = max(min(body_h * 0.18, aw * 0.068, 13.0), 4.8)
     wm_w = measure_fn(wm_text, True, wm_f)
-    show_wm_text = bool(body_h >= 36.0 and aw >= 135.0 and wm_w < aw * 0.65)
+    show_wm_text = bool(body_h >= 64.0 and aw >= 155.0 and wm_w < aw * 0.65)
     wm_pad_r = max(min(aw * 0.06, 12.0), 5.0)
     wm_pad_b = max(min(body_h * 0.10, 6.0), 3.0)
 
@@ -3722,15 +3720,16 @@ def _layout_signature_card(aw, ah, header_title, body_lines, measure_fn, eff_log
     pad_bot = min(max(body_h * 0.07, 1.5), 4.5)
     body_avail_h = max(body_h - pad_top - pad_bot, 4.0)
 
-    min_readable_spacing = 4.2
+    # Preserve all user-selected lines unless the card is too short to fit lines legibly at ~2.2pt min spacing
+    min_readable_spacing = 2.2
     max_fit_lines = max(1, int(body_avail_h / min_readable_spacing))
     kept_lines = _prioritize_stamp_body_lines(body_lines, max_fit_lines)
 
     m = max(len(kept_lines), 1)
     spacing = min(body_avail_h / m, 16.0)
     extra_v = max((body_avail_h - spacing * m) * 0.35, 0.0)
-    base_f = min(max(spacing * 0.72, 2.6), 10.5)
-    min_body_f = max(min(base_f * 0.74, 3.3), 2.5)
+    base_f = min(max(spacing * 0.72, 1.8), 10.5)
+    min_body_f = max(min(base_f * 0.74, 3.0), 1.6)
 
     laid_out_lines = []
     for idx, (txt, is_b, col) in enumerate(kept_lines):
