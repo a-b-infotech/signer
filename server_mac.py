@@ -1978,11 +1978,12 @@ class DirectDeliveryManager:
                         "Runtime.evaluate",
                         {
                             "expression": """(() => {
-                                const docVisible = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')].some(el => {
+                                const docVisible = [...document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="menu"] li, ul li')].some(el => {
+                                    if (el.closest('#side, .message-in, .message-out, [data-testid="msg-container"]')) return false;
                                     const t = (el.innerText || '').trim().split(String.fromCharCode(10))[0].trim().toLowerCase();
                                     const hasIco = !!el.querySelector('span[data-icon*="document" i]');
                                     const r = el.getBoundingClientRect();
-                                    return (t === 'document' || hasIco) && r.width > 5 && r.height > 5;
+                                    return (t === 'document' || hasIco) && r.width > 10 && r.height > 10 && r.top >= 0 && r.bottom <= window.innerHeight;
                                 });
                                 if (docVisible) return JSON.stringify({state: 'MENU_OPEN'});
                                 const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
@@ -2006,13 +2007,16 @@ class DirectDeliveryManager:
                         "Runtime.evaluate",
                         {
                             "expression": """(() => {
-                                const items = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')];
+                                const items = [...document.querySelectorAll('[role="menuitem"], [role="menu"] button, [role="menu"] li, ul li')];
                                 for (const el of items) {
+                                    if (el.closest('#side, .message-in, .message-out, [data-testid="msg-container"]')) continue;
                                     const t = (el.innerText || '').trim().split(String.fromCharCode(10))[0].trim().toLowerCase();
                                     const hasIco = !!el.querySelector('span[data-icon*="document" i]');
                                     if (t === 'document' || hasIco) {
                                         const r = el.getBoundingClientRect();
-                                        if (r.width > 5 && r.height > 5) return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2});
+                                        if (r.width > 10 && r.height > 10 && r.top >= 0 && r.bottom <= window.innerHeight) {
+                                            return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2});
+                                        }
                                     }
                                 }
                                 return '';
