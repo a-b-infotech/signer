@@ -1908,13 +1908,32 @@ class DirectDeliveryManager:
             if status_cb:
                 status_cb(f"Attaching {os.path.basename(abs_path)}...")
 
+            # Dismiss any leftover un-sent media/document preview overlay from a prior aborted attempt
+            try:
+                cdp.call(
+                    "Runtime.evaluate",
+                    {
+                        "expression": """(() => {
+                            const hasPrev = document.querySelector('div[role="button"][aria-label^="Send" i], button[aria-label^="Send" i], [data-testid="send"], span[data-icon="wds-ic-send-filled"]');
+                            if (hasPrev) {
+                                const clsBtn = document.querySelector('[aria-label="Close"][role="button"], button[aria-label="Close"]');
+                                if (clsBtn) clsBtn.click();
+                            }
+                        })()""",
+                        "returnByValue": True,
+                    },
+                )
+                time.sleep(0.15)
+            except Exception:
+                pass
+
             node_ids = []
             for _attempt in range(3):
                 cdp.call(
                     "Runtime.evaluate",
                     {
                         "expression": """(() => {
-                            const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach"], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
+                            const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
                             if (!el) return false;
                             (el.closest('button, [role="button"]') || el).click();
                             return true;
@@ -1922,7 +1941,7 @@ class DirectDeliveryManager:
                         "returnByValue": True,
                     },
                 )
-                time.sleep(0.35)
+                time.sleep(0.4)
                 doc_res = cdp.call("DOM.getDocument", {"depth": -1})
                 root_id = doc_res["root"]["nodeId"]
                 q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
@@ -1950,54 +1969,99 @@ class DirectDeliveryManager:
             if status_cb:
                 status_cb("Sending automatically...")
 
+            # WhatsApp Web / Business Web (2025-2026) preview Send selector:
+            # supports legacy icons AND modern `div[aria-label="Send 1 selected"]` / `Send` buttons
+            send_find_js = """(() => {
+                const sels = [
+                    '[data-testid="send"]',
+                    'span[data-icon="send"]',
+                    'span[data-icon="wds-ic-send-filled"]',
+                    'span[data-icon="send-filled"]',
+                    'div[role="button"][aria-label="Send"]',
+                    'button[aria-label="Send"]',
+                    'div[role="button"][aria-label^="Send " i]',
+                    'button[aria-label^="Send " i]',
+                    'div[aria-label="Send"]',
+                    'div[aria-label^="Send " i]'
+                ];
+                for (const sel of sels) {
+                    const els = document.querySelectorAll(sel);
+                    for (const el of els) {
+                        if (el.closest('[data-testid="last-msg-status"]')) continue;
+                        const btn = el.closest('button, [role="button"]') || el;
+                        const r = btn.getBoundingClientRect();
+                        if (r && r.width > 8 && r.height > 8) return btn;
+                    }
+                }
+                return null;
+            })()"""
+
             sent_clicked = False
-            send_end = time.time() + 18.0
+            clicked_rect = None
+            send_end = time.time() + 20.0
             cap_json = json.dumps(caption or "")
             while time.time() < send_end:
                 click_res = cdp.call(
                     "Runtime.evaluate",
                     {
                         "expression": f"""(() => {{
-                            const sendIcon = document.querySelector('[data-testid="send"], span[data-icon="send"], span[data-icon="wds-ic-send-filled"], div[aria-label="Send"], button[aria-label="Send"]');
-                            if (!sendIcon) return 'WAITING';
-                            const btn = sendIcon.closest('button, [role="button"]') || sendIcon;
-                            if (btn.getAttribute('aria-disabled') === 'true' || btn.disabled) return 'DISABLED';
+                            const btn = {send_find_js};
+                            if (!btn) return JSON.stringify({{status: 'WAITING'}});
+                            if (btn.getAttribute('aria-disabled') === 'true' || btn.disabled) return JSON.stringify({{status: 'DISABLED'}});
                             const cap = {cap_json};
-                            if (cap) {{
-                                const capBox = document.querySelector('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][data-tab]');
+                            if (cap && !btn.__abiCapDone) {{
+                                const capBox = document.querySelector('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][title*="caption" i]');
                                 if (capBox) {{
                                     capBox.focus();
                                     document.execCommand('insertText', false, cap);
                                 }}
+                                btn.__abiCapDone = true;
                             }}
+                            const r = btn.getBoundingClientRect();
                             btn.click();
-                            return 'SENT';
+                            return JSON.stringify({{status: 'SENT', x: r.left + r.width / 2, y: r.top + r.height / 2}});
                         }})()""",
                         "returnByValue": True,
                     },
                 )
-                val = (click_res.get("result") or {}).get("value")
-                if val == "SENT":
+                raw_v = (click_res.get("result") or {}).get("value") or "{}"
+                try:
+                    info = json.loads(raw_v) if isinstance(raw_v, str) else {}
+                except Exception:
+                    info = {}
+                if info.get("status") == "SENT":
                     sent_clicked = True
+                    clicked_rect = (float(info.get("x", 0)), float(info.get("y", 0)))
                     break
                 time.sleep(0.2)
 
             if not sent_clicked:
                 raise TimeoutError("WhatsApp preview Send button did not appear in time.")
 
-            # Brief flush while keeping WhatsApp warm in background for fast subsequent sends
-            flush_end = time.time() + 4.0
+            # Brief flush while keeping WhatsApp warm; fallback to native CDP mouse click if React ignored .click()
+            flush_end = time.time() + 5.0
+            dispatched_native = False
+            start_flush = time.time()
             while time.time() < flush_end:
                 chk = cdp.call(
                     "Runtime.evaluate",
                     {
-                        "expression": "!!document.querySelector('[data-testid=\"send\"], span[data-icon=\"send\"], span[data-icon=\"wds-ic-send-filled\"]')",
+                        "expression": f"!!({send_find_js})",
                         "returnByValue": True,
                     },
                 )
-                if not (chk.get("result") or {}).get("value"):
+                still_open = bool((chk.get("result") or {}).get("value"))
+                if not still_open:
                     time.sleep(0.8)
                     break
+                if not dispatched_native and (time.time() - start_flush) >= 1.0 and clicked_rect and clicked_rect[0] > 0:
+                    dispatched_native = True
+                    try:
+                        cx, cy = clicked_rect
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
+                    except Exception:
+                        pass
                 time.sleep(0.25)
 
             cfg["wa_logged_in"] = True
