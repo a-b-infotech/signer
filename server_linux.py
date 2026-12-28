@@ -1975,7 +1975,7 @@ class DirectDeliveryManager:
                         {
                             "expression": """(() => {
                                 const docVisible = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')].some(el => {
-                                    const t = (el.innerText || '').trim().split('\n')[0].trim().toLowerCase();
+                                    const t = (el.innerText || '').trim().split(String.fromCharCode(10))[0].trim().toLowerCase();
                                     const hasIco = !!el.querySelector('span[data-icon*="document" i]');
                                     const r = el.getBoundingClientRect();
                                     return (t === 'document' || hasIco) && r.width > 5 && r.height > 5;
@@ -2004,7 +2004,7 @@ class DirectDeliveryManager:
                             "expression": """(() => {
                                 const items = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')];
                                 for (const el of items) {
-                                    const t = (el.innerText || '').trim().split('\n')[0].trim().toLowerCase();
+                                    const t = (el.innerText || '').trim().split(String.fromCharCode(10))[0].trim().toLowerCase();
                                     const hasIco = !!el.querySelector('span[data-icon*="document" i]');
                                     if (t === 'document' || hasIco) {
                                         const r = el.getBoundingClientRect();
