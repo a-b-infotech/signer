@@ -1873,6 +1873,12 @@ class DirectDeliveryManager:
                         const onWa = location.hostname === 'web.whatsapp.com';
                         const loaded = !!document.querySelector('#side');
                         if (onWa && loaded) {{
+                            // Dismiss any leftover preview overlay before switching chat
+                            const oldPrev = document.querySelector('div[role="button"][aria-label^="Send" i], button[aria-label^="Send" i], [data-testid="send"], span[data-icon="wds-ic-send-filled"]');
+                            if (oldPrev) {{
+                                const clsBtn = document.querySelector('[aria-label="Close"][role="button"], button[aria-label="Close"]');
+                                if (clsBtn) clsBtn.click();
+                            }}
                             const a = document.createElement('a');
                             a.href = {json.dumps(target_url)};
                             a.style.display = 'none';
@@ -1891,9 +1897,9 @@ class DirectDeliveryManager:
                 cdp.call("Page.enable")
                 cdp.call("Page.navigate", {"url": target_url})
             elif nav_mode == "SPA_JUMP":
-                time.sleep(0.55)
+                time.sleep(0.95)
 
-            # Fast poll (0.2s) for chat ready / invalid number / QR prompt
+            # Wait cleanly for target chat hydration & no "Starting chat..." modal
             state = "LOADING"
             wait_end = time.time() + 35.0
             retried_hard_nav = False
@@ -1906,8 +1912,9 @@ class DirectDeliveryManager:
                             if (document.querySelector('canvas[aria-label*="Scan"], [data-ref] canvas')) return 'QR';
                             const bodyTxt = (document.body && document.body.innerText) || '';
                             if (/phone number shared via url is invalid/i.test(bodyTxt)) return 'INVALID_PHONE';
+                            if (document.querySelector('[data-animate-modal-popup], [aria-label="Starting chat"]')) return 'LOADING';
                             const main = document.querySelector('#main');
-                            const attach = document.querySelector('button[title="Attach"], button[aria-label*="Attach"], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
+                            const attach = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
                             if (main && attach) return 'READY';
                             return 'LOADING';
                         })()""",
@@ -1921,7 +1928,7 @@ class DirectDeliveryManager:
                     retried_hard_nav = True
                     cdp.call("Page.enable")
                     cdp.call("Page.navigate", {"url": target_url})
-                time.sleep(0.2)
+                time.sleep(0.25)
 
             if state == "QR":
                 try:
@@ -1936,89 +1943,75 @@ class DirectDeliveryManager:
             if state != "READY":
                 raise TimeoutError("Timed out waiting for WhatsApp Web chat to open.")
 
+            # Brief settle so #main footer & attach handlers are hydrated before clicking Attach
+            time.sleep(0.45)
+
             if status_cb:
                 status_cb(f"Attaching {os.path.basename(abs_path)}...")
 
-            # Dismiss any leftover un-sent media/document preview overlay from a prior aborted attempt
-            try:
-                cdp.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": """(() => {
-                            const hasPrev = document.querySelector('div[role="button"][aria-label^="Send" i], button[aria-label^="Send" i], [data-testid="send"], span[data-icon="wds-ic-send-filled"]');
-                            if (hasPrev) {
-                                const clsBtn = document.querySelector('[aria-label="Close"][role="button"], button[aria-label="Close"]');
-                                if (clsBtn) clsBtn.click();
-                            }
-                        })()""",
-                        "returnByValue": True,
-                    },
-                )
-                time.sleep(0.15)
-            except Exception:
-                pass
-
-            node_ids = []
-            for _attempt in range(3):
-                cdp.call(
-                    "Runtime.evaluate",
-                    {
-                        "expression": """(() => {
-                            const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
-                            if (!el) return false;
-                            (el.closest('button, [role="button"]') || el).click();
-                            return true;
-                        })()""",
-                        "returnByValue": True,
-                    },
-                )
-                time.sleep(0.4)
+            # Strictly locate the genuine Document/All-files input (`accept="*"` / `*/*` / `multiple`),
+            # NEVER fall back to background `accept="image/*"` (`multiple=false`) composer inputs!
+            chosen_nid = None
+            for _attempt in range(8):
+                # Click Attach (+) only when Document input isn't already mounted (don't toggle menu closed!)
+                if _attempt in (0, 3, 6):
+                    cdp.call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": """(() => {
+                                if (document.querySelector('input[type="file"][accept="*"], input[type="file"][accept="*/*"], input[type="file"][multiple]')) return 'ALREADY_OPEN';
+                                const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
+                                if (!el) return 'NO_ATTACH';
+                                (el.closest('button, [role="button"]') || el).click();
+                                return 'CLICKED';
+                            })()""",
+                            "returnByValue": True,
+                        },
+                    )
+                time.sleep(0.35)
                 doc_res = cdp.call("DOM.getDocument", {"depth": -1})
                 root_id = doc_res["root"]["nodeId"]
                 q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
-                node_ids = q_res.get("nodeIds") or []
-                if node_ids:
+                for nid in (q_res.get("nodeIds") or []):
+                    try:
+                        attrs = cdp.call("DOM.getAttributes", {"nodeId": nid}).get("attributes", [])
+                        attr_dict = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+                        acc = (attr_dict.get("accept") or "").strip().lower()
+                        is_mult = ("multiple" in attr_dict)
+                        if acc in ("*", "*/*") or (is_mult and "image/" not in acc and "video/" not in acc):
+                            chosen_nid = nid
+                            break
+                    except Exception:
+                        pass
+                if chosen_nid is not None:
                     break
 
-            if not node_ids:
-                raise RuntimeError("Could not locate WhatsApp file attachment input.")
-
-            chosen_nid = node_ids[0]
-            for nid in node_ids:
-                try:
-                    attrs = cdp.call("DOM.getAttributes", {"nodeId": nid}).get("attributes", [])
-                    attr_dict = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
-                    acc = (attr_dict.get("accept") or "").strip().lower()
-                    if acc in ("*", "*/*", "") or ("image/" not in acc and "video/" not in acc):
-                        chosen_nid = nid
-                        break
-                except Exception:
-                    pass
+            if chosen_nid is None:
+                raise RuntimeError("Could not locate WhatsApp Document attachment input. Please ensure chat is open and try again.")
 
             cdp.call("DOM.setFileInputFiles", {"nodeId": chosen_nid, "files": [abs_path]})
 
             if status_cb:
                 status_cb("Sending automatically...")
 
-            # WhatsApp Web / Business Web (2025-2026) preview Send selector:
-            # supports legacy icons AND modern `div[aria-label="Send 1 selected"]` / `Send` buttons
+            # WhatsApp Web / Business Web (2025-2026) preview Send selector
             send_find_js = """(() => {
                 const sels = [
                     '[data-testid="send"]',
-                    'span[data-icon="send"]',
                     'span[data-icon="wds-ic-send-filled"]',
                     'span[data-icon="send-filled"]',
-                    'div[role="button"][aria-label="Send"]',
-                    'button[aria-label="Send"]',
+                    'span[data-icon="send"]',
                     'div[role="button"][aria-label^="Send " i]',
                     'button[aria-label^="Send " i]',
-                    'div[aria-label="Send"]',
-                    'div[aria-label^="Send " i]'
+                    'div[role="button"][aria-label="Send"]',
+                    'button[aria-label="Send"]',
+                    'div[aria-label^="Send " i]',
+                    'div[aria-label="Send"]'
                 ];
                 for (const sel of sels) {
                     const els = document.querySelectorAll(sel);
                     for (const el of els) {
-                        if (el.closest('[data-testid="last-msg-status"]')) continue;
+                        if (el.closest('#side') || el.closest('[data-testid="last-msg-status"]')) continue;
                         const btn = el.closest('button, [role="button"]') || el;
                         const r = btn.getBoundingClientRect();
                         if (r && r.width > 8 && r.height > 8) return btn;
@@ -2027,50 +2020,74 @@ class DirectDeliveryManager:
                 return null;
             })()"""
 
+            # Wait for file preview overlay + enabled Send button, then let file blob settle before sending
+            preview_ready_at = None
             sent_clicked = False
             clicked_rect = None
-            send_end = time.time() + 20.0
+            send_end = time.time() + 25.0
             cap_json = json.dumps(caption or "")
             while time.time() < send_end:
-                click_res = cdp.call(
+                chk_res = cdp.call(
                     "Runtime.evaluate",
                     {
                         "expression": f"""(() => {{
                             const btn = {send_find_js};
                             if (!btn) return JSON.stringify({{status: 'WAITING'}});
                             if (btn.getAttribute('aria-disabled') === 'true' || btn.disabled) return JSON.stringify({{status: 'DISABLED'}});
-                            const cap = {cap_json};
-                            if (cap && !btn.__abiCapDone) {{
-                                const capBox = document.querySelector('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][title*="caption" i]');
-                                if (capBox) {{
-                                    capBox.focus();
-                                    document.execCommand('insertText', false, cap);
-                                }}
-                                btn.__abiCapDone = true;
-                            }}
                             const r = btn.getBoundingClientRect();
-                            btn.click();
-                            return JSON.stringify({{status: 'SENT', x: r.left + r.width / 2, y: r.top + r.height / 2}});
+                            return JSON.stringify({{status: 'READY', x: r.left + r.width / 2, y: r.top + r.height / 2}});
                         }})()""",
                         "returnByValue": True,
                     },
                 )
-                raw_v = (click_res.get("result") or {}).get("value") or "{}"
+                raw_v = (chk_res.get("result") or {}).get("value") or "{}"
                 try:
                     info = json.loads(raw_v) if isinstance(raw_v, str) else {}
                 except Exception:
                     info = {}
-                if info.get("status") == "SENT":
-                    sent_clicked = True
-                    clicked_rect = (float(info.get("x", 0)), float(info.get("y", 0)))
-                    break
+                if info.get("status") == "READY":
+                    if preview_ready_at is None:
+                        preview_ready_at = time.time()
+                    # Give WhatsApp 0.45s after preview renders so FileReader finishes attaching payload
+                    if (time.time() - preview_ready_at) >= 0.45:
+                        click_res = cdp.call(
+                            "Runtime.evaluate",
+                            {
+                                "expression": f"""(() => {{
+                                    const btn = {send_find_js};
+                                    if (!btn) return JSON.stringify({{status: 'WAITING'}});
+                                    const cap = {cap_json};
+                                    if (cap && !btn.__abiCapDone) {{
+                                        const capBox = document.querySelector('div[contenteditable="true"][aria-label*="caption" i], div[contenteditable="true"][title*="caption" i]');
+                                        if (capBox) {{
+                                            capBox.focus();
+                                            document.execCommand('insertText', false, cap);
+                                        }}
+                                        btn.__abiCapDone = true;
+                                    }}
+                                    const r = btn.getBoundingClientRect();
+                                    btn.click();
+                                    return JSON.stringify({{status: 'SENT', x: r.left + r.width / 2, y: r.top + r.height / 2}});
+                                }})()""",
+                                "returnByValue": True,
+                            },
+                        )
+                        c_raw = (click_res.get("result") or {}).get("value") or "{}"
+                        try:
+                            c_info = json.loads(c_raw) if isinstance(c_raw, str) else {}
+                        except Exception:
+                            c_info = {}
+                        if c_info.get("status") == "SENT":
+                            sent_clicked = True
+                            clicked_rect = (float(c_info.get("x", 0)), float(c_info.get("y", 0)))
+                            break
                 time.sleep(0.2)
 
             if not sent_clicked:
                 raise TimeoutError("WhatsApp preview Send button did not appear in time.")
 
-            # Brief flush while keeping WhatsApp warm; fallback to native CDP mouse click if React ignored .click()
-            flush_end = time.time() + 5.0
+            # Flush upload cleanly while keeping headless session warm; fallback to native CDP click once if still open
+            flush_end = time.time() + 6.0
             dispatched_native = False
             start_flush = time.time()
             while time.time() < flush_end:
@@ -2083,9 +2100,9 @@ class DirectDeliveryManager:
                 )
                 still_open = bool((chk.get("result") or {}).get("value"))
                 if not still_open:
-                    time.sleep(0.8)
+                    time.sleep(1.5)
                     break
-                if not dispatched_native and (time.time() - start_flush) >= 1.0 and clicked_rect and clicked_rect[0] > 0:
+                if not dispatched_native and (time.time() - start_flush) >= 1.2 and clicked_rect and clicked_rect[0] > 0:
                     dispatched_native = True
                     try:
                         cx, cy = clicked_rect
@@ -18133,7 +18150,7 @@ class VisualPdfSignerApp:
         def _worker():
             try:
                 digits = DirectDeliveryManager.send_whatsapp_direct(
-                    fpath, phone, caption=f"Document: {os.path.basename(fpath)}", cfg=cfg
+                    fpath, phone, caption="", cfg=cfg
                 )
                 self._delivery_cfg["wa_logged_in"] = True
                 logger.info(f"WhatsApp file sent hands-free to +{digits}: {os.path.basename(fpath)}")
