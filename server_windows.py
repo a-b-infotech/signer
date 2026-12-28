@@ -1262,6 +1262,16 @@ class _MiniCdpClient:
         if " 101 " not in status_line:
             raise ConnectionError(f"CDP WebSocket handshake failed: {status_line}")
         self._msg_id = 0
+        self.events = []
+
+    def pop_events(self, method_name: str = None):
+        if not method_name:
+            out = list(self.events)
+            self.events.clear()
+            return out
+        matched = [e for e in self.events if e.get("method") == method_name]
+        self.events = [e for e in self.events if e.get("method") != method_name]
+        return matched
 
     def close(self):
         try:
@@ -1339,7 +1349,11 @@ class _MiniCdpClient:
         while time.time() < deadline:
             raw = self._recv_message()
             data = json.loads(raw)
-            if data.get("id") == cid:
+            if "method" in data:
+                self.events.append(data)
+                if len(self.events) > 200:
+                    self.events = self.events[-100:]
+            elif data.get("id") == cid:
                 if "error" in data:
                     raise RuntimeError(f"CDP {method} error: {data['error'].get('message', data['error'])}")
                 return data.get("result", {})
@@ -1918,47 +1932,109 @@ class DirectDeliveryManager:
             if status_cb:
                 status_cb(f"Attaching {os.path.basename(abs_path)}...")
 
-            # Strictly locate the genuine Document/All-files input (`accept="*"` / `*/*` / `multiple`),
-            # NEVER fall back to background `accept="image/*"` (`multiple=false`) composer inputs!
-            chosen_nid = None
-            for _attempt in range(8):
-                # Click Attach (+) only when Document input isn't already mounted (don't toggle menu closed!)
-                if _attempt in (0, 3, 6):
-                    cdp.call(
+            # Modern WhatsApp Web creates the Document <input type="file"> dynamically when "Document"
+            # is clicked in the Attach menu, so intercept the native FileChooser + click natively via CDP!
+            cdp.call("Page.enable")
+            cdp.call("Page.setInterceptFileChooserDialog", {"enabled": True})
+            try:
+                fc_backend_nid = None
+                chosen_nid = None
+                cdp.pop_events("Page.fileChooserOpened")
+
+                for _attempt in range(3):
+                    # 1. Open Attach (+) menu using native pointer click if "Document" menu item isn't visible yet
+                    att_res = cdp.call(
                         "Runtime.evaluate",
                         {
                             "expression": """(() => {
-                                if (document.querySelector('input[type="file"][accept="*"], input[type="file"][accept="*/*"], input[type="file"][multiple]')) return 'ALREADY_OPEN';
+                                const docVisible = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')].some(el => {
+                                    const t = (el.innerText || '').trim().split('\n')[0].trim().toLowerCase();
+                                    const hasIco = !!el.querySelector('span[data-icon*="document" i]');
+                                    const r = el.getBoundingClientRect();
+                                    return (t === 'document' || hasIco) && r.width > 5 && r.height > 5;
+                                });
+                                if (docVisible) return JSON.stringify({state: 'MENU_OPEN'});
                                 const el = document.querySelector('button[title="Attach"], button[aria-label*="Attach" i], span[data-icon="plus"], span[data-icon="plus-rounded"], span[data-icon="clip"]');
-                                if (!el) return 'NO_ATTACH';
-                                (el.closest('button, [role="button"]') || el).click();
-                                return 'CLICKED';
+                                if (!el) return JSON.stringify({state: 'NO_ATTACH'});
+                                const b = el.closest('button, [role="button"]') || el;
+                                const r = b.getBoundingClientRect();
+                                return JSON.stringify({state: 'CLICK_ATTACH', x: r.left + r.width / 2, y: r.top + r.height / 2});
                             })()""",
                             "returnByValue": True,
                         },
                     )
-                time.sleep(0.35)
-                doc_res = cdp.call("DOM.getDocument", {"depth": -1})
-                root_id = doc_res["root"]["nodeId"]
-                q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
-                for nid in (q_res.get("nodeIds") or []):
-                    try:
-                        attrs = cdp.call("DOM.getAttributes", {"nodeId": nid}).get("attributes", [])
-                        attr_dict = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
-                        acc = (attr_dict.get("accept") or "").strip().lower()
-                        is_mult = ("multiple" in attr_dict)
-                        if acc in ("*", "*/*") or (is_mult and "image/" not in acc and "video/" not in acc):
-                            chosen_nid = nid
+                    att_info = json.loads((att_res.get("result") or {}).get("value") or "{}")
+                    if att_info.get("state") == "CLICK_ATTACH" and att_info.get("x", 0) > 0:
+                        ax, ay = float(att_info["x"]), float(att_info["y"])
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": ax, "y": ay, "button": "left", "clickCount": 1})
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": ax, "y": ay, "button": "left", "clickCount": 1})
+                        time.sleep(0.45)
+
+                    # 2. Locate and click the "Document" menu item natively so fileChooserOpened / input[accept="*"] fires
+                    doc_btn_res = cdp.call(
+                        "Runtime.evaluate",
+                        {
+                            "expression": """(() => {
+                                const items = [...document.querySelectorAll('li, [role="menuitem"], div[role="button"], button')];
+                                for (const el of items) {
+                                    const t = (el.innerText || '').trim().split('\n')[0].trim().toLowerCase();
+                                    const hasIco = !!el.querySelector('span[data-icon*="document" i]');
+                                    if (t === 'document' || hasIco) {
+                                        const r = el.getBoundingClientRect();
+                                        if (r.width > 5 && r.height > 5) return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2});
+                                    }
+                                }
+                                return '';
+                            })()""",
+                            "returnByValue": True,
+                        },
+                    )
+                    doc_pt_raw = (doc_btn_res.get("result") or {}).get("value") or ""
+                    if doc_pt_raw:
+                        dpt = json.loads(doc_pt_raw)
+                        dx, dy = float(dpt["x"]), float(dpt["y"])
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": dx, "y": dy, "button": "left", "clickCount": 1})
+                        cdp.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": dx, "y": dy, "button": "left", "clickCount": 1})
+                        time.sleep(0.45)
+
+                    # Pump events & check intercepted Page.fileChooserOpened first
+                    cdp.call("Runtime.evaluate", {"expression": "1", "returnByValue": True})
+                    fc_evts = cdp.pop_events("Page.fileChooserOpened")
+                    if fc_evts:
+                        fc_backend_nid = (fc_evts[-1].get("params") or {}).get("backendNodeId")
+                        if fc_backend_nid:
                             break
-                    except Exception:
-                        pass
-                if chosen_nid is not None:
-                    break
 
-            if chosen_nid is None:
-                raise RuntimeError("Could not locate WhatsApp Document attachment input. Please ensure chat is open and try again.")
+                    # Fallback: check DOM for newly mounted accept="*"/"*/*"/"multiple" non-image file input
+                    doc_res = cdp.call("DOM.getDocument", {"depth": -1})
+                    root_id = doc_res["root"]["nodeId"]
+                    q_res = cdp.call("DOM.querySelectorAll", {"nodeId": root_id, "selector": "input[type='file']"})
+                    for nid in (q_res.get("nodeIds") or []):
+                        try:
+                            attrs = cdp.call("DOM.getAttributes", {"nodeId": nid}).get("attributes", [])
+                            attr_dict = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+                            acc = (attr_dict.get("accept") or "").strip().lower()
+                            is_mult = ("multiple" in attr_dict)
+                            if acc in ("*", "*/*") or (is_mult and "image/" not in acc and "video/" not in acc):
+                                chosen_nid = nid
+                                break
+                        except Exception:
+                            pass
+                    if chosen_nid is not None:
+                        break
+                    time.sleep(0.3)
 
-            cdp.call("DOM.setFileInputFiles", {"nodeId": chosen_nid, "files": [abs_path]})
+                if fc_backend_nid is not None:
+                    cdp.call("DOM.setFileInputFiles", {"backendNodeId": fc_backend_nid, "files": [abs_path]})
+                elif chosen_nid is not None:
+                    cdp.call("DOM.setFileInputFiles", {"nodeId": chosen_nid, "files": [abs_path]})
+                else:
+                    raise RuntimeError("Could not locate WhatsApp Document attachment input. Please ensure chat is open and try again.")
+            finally:
+                try:
+                    cdp.call("Page.setInterceptFileChooserDialog", {"enabled": False})
+                except Exception:
+                    pass
 
             if status_cb:
                 status_cb("Sending automatically...")
