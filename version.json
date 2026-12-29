@@ -1,7 +1,7 @@
 {
-  "version": "2.2.1",
+  "version": "2.2.2",
   "name": "A B INFOTECH - PDF Sign & All-in-One Power Suite",
-  "release_date": "2026-11-04",
+  "release_date": "2026-12-29",
   "download_url": "https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Windows_Setup.exe",
   "android_download_url": "https://github.com/a-b-infotech/signer/releases/latest/download/Abinfo_Signer_Android.apk",
   "fallback_url": "https://github.com/a-b-infotech/signer/releases/download/v1.1/Abinfo_Signer_Windows_Setup.exe",
